@@ -1,0 +1,55 @@
+[package]
+name = "kioku"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+anyhow = "1.0.105"
+argon2 = "0.6.0"
+async-trait = "0.1.92"
+async_zip = { version = "0.0.19", features = ["tokio"] }
+axum = { version = "0.8.9", features = ["macros", "http2", "multipart"] }
+axum-extra = { version = "0.12.6", features = ["cookie"] }
+blake3 = { version = "1.8.7", features = ["rayon", "mmap"] }
+bytes = "1.12.2"
+chacha20poly1305 = "0.11.0"
+clap = { version = "4.6.10", features = ["derive", "env"] }
+dotenvy = "0.15.7"
+fs4 = "1.1.0"
+futures-util = "0.3.34"
+governor = "0.10.4"
+hex = "0.4.3"
+http-range-header = "1.1.0"
+mimalloc = "0.1.52"
+mime_guess = "2.0.5"
+object_store = { version = "0.14.2", features = ["aws"] }
+percent-encoding = "2.3.2"
+rand = "0.10.4"
+rust-embed = "8.14.0"
+rusty-s3 = "0.12.0"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+sha2 = "0.11.2"
+sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio", "sqlite", "migrate", "macros", "derive"] }
+syntect = { version = "5.3.0", default-features = false, features = ["default-fancy"] }
+tokio = { version = "1.54.1", features = ["full"] }
+tokio-util = { version = "0.7.20", features = ["io", "compat"] }
+tower = "0.5.3"
+tower-http = { version = "0.7.1", features = ["compression-gzip", "compression-br", "trace", "set-header"] }
+tracing = "0.1.44"
+tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
+two-face = { version = "0.5.2", default-features = false, features = ["syntect-default-fancy"] }
+uuid = { version = "1.29.3", features = ["v7"] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true
+
+# Hashing, argon2 and syntax highlighting are unusable unoptimized.
+[profile.dev.package."*"]
+opt-level = 2
+
+[workspace]
+members = ["crates/hasher"]

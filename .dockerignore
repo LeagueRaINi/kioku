@@ -1,0 +1,46 @@
+# The image build needs: Cargo.toml, Cargo.lock, .cargo/, crates/, src/, migrations/, web/.
+
+# Build output and runtime data
+target
+**/target
+data
+*.db
+*.db-shm
+*.db-wal
+*.log
+
+# Secrets
+.env
+.env.*
+
+# VCS
+.git
+.gitignore
+.gitattributes
+.github
+
+# Container files (not needed inside the build context)
+Dockerfile
+Containerfile
+.dockerignore
+.containerignore
+compose.yaml
+compose.*.yaml
+docker-compose*.yml
+docker-compose*.yaml
+
+# Docs
+*.md
+
+# Editor / OS junk
+.vscode
+.idea
+.fleet
+.zed
+*.swp
+*.swo
+*~
+**/*.rs.bk
+**/.DS_Store
+**/Thumbs.db
+**/desktop.ini

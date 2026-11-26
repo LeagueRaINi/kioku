@@ -1,0 +1,21 @@
+# Build output
+/target/
+
+# Runtime data: database, stored files, master key
+/data/
+*.db
+*.db-wal
+*.db-shm
+master.key
+
+# Local configuration and secrets
+.env
+.env.*
+!.env.example
+
+# Editor / OS
+.vscode/
+.idea/
+*.swp
+.DS_Store
+Thumbs.db

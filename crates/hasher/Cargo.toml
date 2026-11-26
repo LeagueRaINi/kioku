@@ -1,0 +1,11 @@
+[package]
+name = "kioku-hasher"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+blake3 = { version = "1.8.7", default-features = false, features = ["wasm32_simd"] }

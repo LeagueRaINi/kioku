@@ -1,0 +1,21 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32">
+  <style>
+    rect { fill: #08090b; }
+    .g { stroke: #f1f2f5; }
+    .lit { fill: #f1f2f5; }
+    @media (prefers-color-scheme: light) {
+      rect { fill: #f9fafb; }
+      .g { stroke: #08090b; }
+      .lit { fill: #08090b; }
+    }
+  </style>
+  <rect width="32" height="32" rx="7"/>
+  <g transform="translate(4 4)">
+    <g class="g" fill="none" stroke-width="1.75" stroke-linecap="round">
+      <circle cx="7" cy="7" r="2.5"/>
+      <circle cx="17.5" cy="9" r="2.5"/>
+      <path d="M9.46 7.47 15.04 8.53M7.66 9.41 9.21 15.1M15.9 10.92 11.92 15.7"/>
+    </g>
+    <circle class="lit" cx="10" cy="18" r="3"/>
+  </g>
+</svg>

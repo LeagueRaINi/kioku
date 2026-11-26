@@ -1,0 +1,103 @@
+// Kioku service worker (classic script, no imports).
+// - App shell only: navigations, /assets/*, /manifest.webmanifest and /api/preview/theme.css are
+//   network-first with a cache fallback; offline navigations get the cached /index.html.
+// - Everything else (all other /api/*, /r/*, downloads, Range requests, non-GET) passes straight
+//   through and is never cached: no API data and no file contents end up in a cache.
+// - POST /share-target (Web Share Target): shared files go into a dedicated cache that the app
+//   reads (and empties) on /files?shared=1.
+'use strict';
+
+const SHELL_CACHE = 'kioku-shell-v1';
+const SHARE_CACHE = 'kioku-share-target';
+const INDEX = '/index.html';
+
+self.addEventListener('install', () => {
+  self.skipWaiting();
+});
+
+self.addEventListener('activate', (event) => {
+  event.waitUntil(
+    (async () => {
+      const keys = await caches.keys();
+      await Promise.all(keys.filter((k) => k !== SHELL_CACHE && k !== SHARE_CACHE).map((k) => caches.delete(k)));
+      await self.clients.claim();
+    })(),
+  );
+});
+
+function isShellRequest(request, url) {
+  if (request.mode === 'navigate') {
+    // Downloads, raw links and the API are navigations too: never treat them as the shell.
+    return !url.pathname.startsWith('/api/') && !url.pathname.startsWith('/r/') && url.pathname !== '/share-target';
+  }
+  return url.pathname.startsWith('/assets/') || url.pathname === '/manifest.webmanifest' || url.pathname === '/api/preview/theme.css';
+}
+
+async function networkFirst(request, navigation) {
+  const cache = await caches.open(SHELL_CACHE);
+  const key = navigation ? INDEX : request;
+  try {
+    const response = await fetch(request);
+    const type = response.headers.get('content-type') || '';
+    const storable = response.ok && response.type === 'basic' && !response.redirected && (!navigation || type.startsWith('text/html'));
+    if (storable) await cache.put(key, response.clone());
+    return response;
+  } catch (err) {
+    const cached = await cache.match(key);
+    if (cached) return cached;
+    return Response.error();
+  }
+}
+
+async function receiveShare(request) {
+  try {
+    const data = await request.formData();
+    const cache = await caches.open(SHARE_CACHE);
+    const stamp = Date.now();
+    let n = 0;
+    const files = data.getAll('files').filter((f) => f && typeof f === 'object' && typeof f.arrayBuffer === 'function');
+    for (const file of files) {
+      const name = file.name || `shared-${stamp}-${n + 1}`;
+      await cache.put(
+        `/share-target/${stamp}-${n}`,
+        new Response(file, {
+          headers: {
+            'content-type': file.type || 'application/octet-stream',
+            'x-file-name': encodeURIComponent(name),
+            'x-last-modified': String(file.lastModified || stamp),
+          },
+        }),
+      );
+      n += 1;
+    }
+    if (!files.length) {
+      // Shared text/links without files become one small text file.
+      const parts = ['title', 'text', 'url'].map((k) => data.get(k)).filter((v) => typeof v === 'string' && v.trim());
+      if (parts.length) {
+        const name = `shared-${new Date(stamp).toISOString().slice(0, 19).replace(/[:T]/g, '-')}.txt`;
+        await cache.put(
+          `/share-target/${stamp}-0`,
+          new Response(`${parts.join('\n')}\n`, {
+            headers: { 'content-type': 'text/plain;charset=utf-8', 'x-file-name': encodeURIComponent(name), 'x-last-modified': String(stamp) },
+          }),
+        );
+      }
+    }
+  } catch (err) {
+    // A malformed share must never strand the user on an error page.
+  }
+  return Response.redirect('/files?shared=1', 303);
+}
+
+self.addEventListener('fetch', (event) => {
+  const request = event.request;
+  const url = new URL(request.url);
+  if (url.origin !== self.location.origin) return;
+  if (request.method === 'POST' && url.pathname === '/share-target') {
+    event.respondWith(receiveShare(request));
+    return;
+  }
+  if (request.method !== 'GET' || request.headers.has('range')) return;
+  if (!isShellRequest(request, url)) return;
+  event.respondWith(networkFirst(request, request.mode === 'navigate'));
+});

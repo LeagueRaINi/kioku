@@ -1,0 +1,72 @@
+# Kioku: `docker compose up -d --build` (or `podman compose up -d --build`).
+#
+# First start: with no users in the database an admin account is created. Unless
+# KIOKU_ADMIN_PASSWORD is set, its random password is printed once in the logs:
+#   docker compose logs kioku | grep -i password
+#
+# Behind a reverse proxy (TLS terminated there): set KIOKU_TRUSTED_PROXY_HOPS to the number of
+# proxies in front (e.g. 1; Cloudflare + your proxy = 2) and KIOKU_SECURE_COOKIES=true.
+# Without that, every client appears to come from the proxy's address.
+#
+# Settings go in an optional `.env` next to this file (template: .env.example).
+#
+# Storage backends (R2, S3-compatible, extra local directories) are set up in the web UI under
+# Admin → Storage. Their credentials are encrypted in the SQLite database with the master key.
+# Extra local directories must be mounted below (writable by uid 65532).
+#
+# Master key: by default it is created on first start as /data/master.key, inside the volume, so a
+# volume backup carries the key together with the encrypted credentials. To keep it out of volume
+# backups, set KIOKU_MASTER_KEY in .env (`openssl rand -hex 32`) or mount a key file from a
+# secret (see the commented `secrets` entries below).
+
+services:
+  kioku:
+    build: .
+    image: kioku:latest
+    restart: unless-stopped
+    ports:
+      # KIOKU_PORT may also carry a host address, e.g. 127.0.0.1:8080 behind a local proxy.
+      - "${KIOKU_PORT:-8080}:8080"
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      # Pinned to the image layout; overrides any value from .env.
+      KIOKU_BIND: 0.0.0.0:8080
+      KIOKU_DATA_DIR: /data
+      # With the master-key secret below:
+      # KIOKU_MASTER_KEY_FILE: /run/secrets/kioku_master_key
+    volumes:
+      # Database + locally stored files. To bind-mount a host directory instead (e.g. ./data:/data),
+      # it must be writable by uid 65532: `sudo chown -R 65532:65532 ./data`
+      # (rootless Podman: append `:U`, i.e. ./data:/data:U).
+      - kioku-data:/data
+    # Master key from a file (64 hex chars, readable by uid 65532), mounted at /run/secrets/:
+    # secrets:
+    #   - kioku_master_key
+    # Repeats the image HEALTHCHECK: Podman drops it when building OCI-format images.
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/kioku", "healthcheck"]
+      interval: 30s
+      timeout: 5s
+      start_period: 10s
+      retries: 3
+    # SIGTERM drains open connections; transfers still running after this are cut off.
+    stop_signal: SIGTERM
+    stop_grace_period: 30s
+    # Hardening: the app writes only to /data (and SQLite temp files to /tmp), runs as uid 65532
+    # and listens on an unprivileged port, so it needs no root filesystem writes and no capabilities.
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+
+# secrets:
+#   kioku_master_key:
+#     file: ./master.key
+
+volumes:
+  kioku-data:

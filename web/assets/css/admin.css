@@ -1,0 +1,678 @@
+/* Account, shares and admin views. View-specific additions only; shared components live in components.css. */
+@layer views {
+  /* Screen-reader-only text (table action column headers). */
+  .adm-sr {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    margin: -1px;
+    padding: 0;
+    overflow: hidden;
+    clip-path: inset(50%);
+    white-space: nowrap;
+    border: 0;
+  }
+
+  /* Content area that refetches in place: dim while a request is in flight. */
+  .adm-content {
+    min-width: 0;
+    transition: opacity var(--dur-2) var(--ease);
+
+    &.adm-busy {
+      opacity: 0.55;
+    }
+  }
+
+  /* Panel headers: the micro-label title (from .card__title) with a leading icon. */
+  .adm-card-title > .icon {
+    flex: none;
+  }
+
+  .adm-card-head {
+    display: grid;
+    gap: var(--space-1);
+    min-width: 0;
+  }
+
+  .adm-card-desc,
+  .adm-note {
+    margin: 0;
+    color: var(--text-2);
+    font-size: var(--fs-2);
+  }
+
+  /* Icon + name (+ secondary line) table cell. */
+  .adm-name {
+    display: flex;
+    align-items: center;
+    gap: var(--space-3);
+    min-width: 12rem;
+    max-width: 32rem;
+  }
+
+  .adm-name__icon {
+    display: grid;
+    place-items: center;
+    flex: none;
+    color: var(--text-3);
+  }
+
+  .adm-name__text {
+    display: grid;
+    min-width: 0;
+    line-height: 1.35;
+  }
+
+  .adm-name__title {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    color: var(--text);
+    font-weight: 500;
+  }
+
+  .adm-name__sub {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    color: var(--text-3);
+    font-size: 12px;
+    font-variant-numeric: tabular-nums;
+  }
+
+  /* Avatars (initial letter): monochrome hairline circle. */
+  .adm-avatar {
+    display: inline-grid;
+    place-items: center;
+    flex: none;
+    width: 24px;
+    height: 24px;
+    border: 1px solid var(--line-strong);
+    border-radius: 50%;
+    color: var(--text-2);
+    font-size: var(--fs-micro);
+    font-weight: 600;
+    line-height: 1;
+  }
+
+  .adm-avatar--lg {
+    width: 40px;
+    height: 40px;
+    font-size: 16px;
+  }
+
+  .adm-user {
+    display: flex;
+    align-items: center;
+    gap: var(--space-2);
+    white-space: nowrap;
+  }
+
+  .adm-user__name {
+    font-weight: 500;
+  }
+
+  /* Account */
+  .adm-account {
+    container-type: inline-size;
+  }
+
+  .adm-profile {
+    display: flex;
+    align-items: center;
+    gap: var(--space-3);
+    min-width: 0;
+  }
+
+  .adm-profile__text {
+    display: grid;
+    justify-items: start;
+    gap: 6px;
+    min-width: 0;
+  }
+
+  .adm-profile__name {
+    margin: 0;
+    font-size: 16px;
+    font-weight: 600;
+    letter-spacing: -0.01em;
+    overflow-wrap: anywhere;
+  }
+
+  /* Dashboard stat panels */
+  .adm-dashboard {
+    container-type: inline-size;
+  }
+
+  .adm-stat {
+    &.adm-stat--warning {
+      border-color: color-mix(in oklch, var(--warning) 40%, var(--line));
+    }
+
+    &.adm-stat--danger {
+      border-color: color-mix(in oklch, var(--danger) 45%, var(--line));
+    }
+  }
+
+  .adm-stat__body {
+    display: grid;
+    gap: var(--space-2);
+    align-content: start;
+  }
+
+  .adm-stat__value {
+    margin: 0;
+    color: var(--text);
+    font-size: 24px;
+    font-weight: 600;
+    line-height: 1.2;
+    letter-spacing: -0.02em;
+    font-variant-numeric: tabular-nums;
+    overflow-wrap: anywhere;
+  }
+
+  .adm-stat__meta {
+    margin: 0;
+    color: var(--text-2);
+    font-size: var(--fs-2);
+    font-variant-numeric: tabular-nums;
+  }
+
+  /* Call-to-action row: tone dot + text + arrow; hover is the neutral row highlight. */
+  .adm-cta {
+    --tone: var(--text-3);
+    display: flex;
+    align-items: center;
+    gap: var(--space-2);
+    min-height: var(--control-h);
+    margin-inline: calc(var(--space-2) * -1);
+    padding: 0 var(--space-2);
+    border-radius: var(--r-control);
+    color: var(--text);
+    font-size: var(--fs-2);
+    font-weight: 500;
+    text-decoration: none;
+    transition: background-color var(--dur-1) var(--ease);
+
+    & > .icon {
+      flex: none;
+      color: var(--text-3);
+      transition: translate var(--dur-2) var(--ease-spring), color var(--dur-2) var(--ease);
+    }
+
+    &:hover {
+      background: var(--hover);
+      text-decoration: none;
+
+      & > .icon {
+        color: var(--text);
+        translate: 2px 0;
+      }
+    }
+
+    &:active {
+      background: var(--press);
+    }
+
+    &:focus-visible {
+      outline: 2px solid var(--accent);
+      outline-offset: 2px;
+    }
+  }
+
+  .adm-cta--warning {
+    --tone: var(--warning);
+  }
+
+  .adm-cta--danger {
+    --tone: var(--danger);
+  }
+
+  .adm-cta__dot {
+    flex: none;
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: var(--tone);
+  }
+
+  .adm-cta__label {
+    flex: 1;
+    min-width: 0;
+  }
+
+  .adm-ok {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    margin: 0;
+    color: var(--text-2);
+    font-size: var(--fs-2);
+
+    & > .icon {
+      flex: none;
+      color: var(--accent);
+    }
+  }
+
+  .adm-integrity {
+    display: grid;
+    margin: 0;
+    padding: 0;
+    list-style: none;
+  }
+
+  .adm-integrity__row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--space-3);
+    padding: 6px 0;
+    color: var(--text-2);
+    font-size: var(--fs-2);
+    font-variant-numeric: tabular-nums;
+
+    & + & {
+      border-top: 1px solid var(--line-faint);
+    }
+  }
+
+  /* The links row lays out horizontally inside the column-flow panel body. */
+  .adm-quicklinks .card__body {
+    flex-direction: row;
+  }
+
+  /* Users: only the active tab shows a count. */
+  .adm-users .tabs__count:empty {
+    display: none;
+  }
+
+  /* Radio choices (quota dialog; dialogs live outside the view, so not nested). */
+  .adm-choices {
+    display: grid;
+    gap: var(--space-2);
+  }
+
+  .adm-choice {
+    display: flex;
+    align-items: flex-start;
+    gap: var(--space-3);
+    padding: var(--space-3);
+    border: 1px solid var(--line);
+    border-radius: var(--r-row);
+    cursor: pointer;
+    transition: border-color var(--dur-2) var(--ease);
+
+    &:hover {
+      border-color: var(--line-strong);
+    }
+
+    &:has(input:checked) {
+      border-color: var(--accent);
+    }
+
+    &:has(input:focus-visible) {
+      outline: 2px solid var(--accent);
+      outline-offset: 2px;
+    }
+
+    & > input {
+      appearance: none;
+      flex: none;
+      width: 16px;
+      height: 16px;
+      margin: 2px 0 0;
+      border: 1px solid var(--line-strong);
+      border-radius: 50%;
+      background: transparent;
+      cursor: pointer;
+      transition: border-width var(--dur-2) var(--ease-spring), border-color var(--dur-2) var(--ease);
+
+      &:checked {
+        border: 5px solid var(--accent);
+      }
+
+      &:focus-visible {
+        outline: none;
+      }
+    }
+  }
+
+  .adm-choice__text {
+    display: grid;
+    gap: 2px;
+    min-width: 0;
+    flex: 1;
+  }
+
+  .adm-choice__label {
+    font-weight: 500;
+  }
+
+  .adm-choice__desc {
+    color: var(--text-2);
+    font-size: var(--fs-2);
+  }
+
+  .adm-inline {
+    display: flex;
+    align-items: center;
+    gap: var(--space-2);
+
+    .adm-choice__text > & {
+      margin-top: 6px;
+    }
+
+    & > .input {
+      max-width: 10rem;
+    }
+  }
+
+  .adm-inline--grow {
+    flex-wrap: wrap;
+
+    & > .input {
+      flex: 1 1 12rem;
+      min-width: 0;
+      max-width: none;
+      font-family: var(--mono);
+    }
+  }
+
+  /* Settings */
+  .adm-settings {
+    container-type: inline-size;
+
+    & .field .switch {
+      margin-top: var(--space-2);
+    }
+  }
+
+  .adm-span {
+    grid-column: 1 / -1;
+  }
+
+  /* Save bar: an opaque strip on the page background, separated by a hairline. */
+  .adm-sticky-actions {
+    position: sticky;
+    bottom: 0;
+    z-index: 2;
+    display: flex;
+    align-items: center;
+    gap: var(--space-2);
+    padding: var(--space-3) 0 calc(var(--space-3) + env(safe-area-inset-bottom, 0px));
+    border-top: 1px solid var(--line);
+    background: var(--bg);
+  }
+
+  .adm-dirty {
+    font-size: var(--fs-2);
+    font-variant-numeric: tabular-nums;
+  }
+
+  /* Narrow containers (phones, split views). */
+  @container (width < 440px) {
+    :is(.adm-account, .adm-dashboard, .adm-settings) .card {
+      padding: var(--space-4);
+    }
+
+    .adm-stat__value {
+      font-size: 20px;
+    }
+
+    .adm-sticky-actions {
+      flex-wrap: wrap;
+
+      & .adm-dirty {
+        flex-basis: 100%;
+      }
+    }
+  }
+
+  /* ───────── Account: ShareX & upload tokens (components/api-tokens.js) ───────── */
+  .tokens-intro {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--space-3);
+    flex-wrap: wrap;
+    & .adm-note {
+      flex: 1;
+      min-width: 16rem;
+    }
+  }
+  .tokens-name {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--space-2);
+    font-weight: 500;
+    & > .icon {
+      color: var(--text-3);
+    }
+  }
+  .tokens-folder {
+    display: flex;
+    align-items: center;
+    gap: var(--space-2);
+    min-height: var(--control-h);
+    padding: 0 4px 0 10px;
+    border: 1px solid var(--line);
+    border-radius: var(--r-control);
+    & > .icon {
+      flex: none;
+      color: var(--text-3);
+    }
+  }
+  .tokens-folder__name {
+    flex: 1;
+    font-size: var(--fs-2);
+  }
+  .tokens-days-wrap {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--space-2);
+    font-size: var(--fs-2);
+  }
+  .tokens-days {
+    width: 88px;
+  }
+  .tokens-secret {
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-5);
+  }
+  .tokens-secret__block {
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-2);
+    padding-top: var(--space-4);
+    border-top: 1px solid var(--line-faint);
+  }
+  .tokens-code {
+    display: flex;
+    align-items: flex-start;
+    gap: var(--space-2);
+    padding: var(--space-2) var(--space-2) var(--space-2) var(--space-3);
+    border: 1px solid var(--line);
+    border-radius: var(--r-row);
+  }
+  .tokens-code__text {
+    flex: 1;
+    min-width: 0;
+    padding-top: 5px;
+    font-size: 12px;
+    line-height: 1.5;
+    color: var(--text-2);
+    word-break: break-all;
+  }
+
+  /* ───────── Storage backends (/admin/storage) ───────── */
+  .adm-backend {
+    gap: var(--space-3);
+    &.is-disabled .adm-backend__name {
+      color: var(--text-2);
+    }
+  }
+  .adm-backend__head {
+    display: flex;
+    align-items: center;
+    gap: var(--space-3);
+    flex-wrap: wrap;
+  }
+  .adm-backend__icon {
+    flex: none;
+    display: grid;
+    place-items: center;
+    width: 32px;
+    height: 32px;
+    border-radius: var(--r-row);
+    border: 1px solid var(--line);
+    color: var(--text-2);
+  }
+  .adm-backend__titles {
+    flex: 1;
+    min-width: 12rem;
+  }
+  .adm-backend__name {
+    font-size: 15px;
+    letter-spacing: -0.01em;
+    overflow-wrap: anywhere;
+  }
+  .adm-backend__kind {
+    color: var(--text-3);
+    font-size: 12px;
+  }
+  .adm-backend__status {
+    --tone: var(--text-3);
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-size: var(--fs-2);
+    color: var(--text-2);
+    white-space: nowrap;
+  }
+  .adm-backend__status--ok {
+    --tone: var(--accent);
+  }
+  .adm-backend__status--error {
+    --tone: var(--danger);
+    color: var(--danger);
+  }
+  .adm-backend__dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: var(--tone);
+  }
+  .adm-backend__error {
+    display: flex;
+    align-items: flex-start;
+    gap: var(--space-2);
+    margin: 0;
+    color: var(--danger);
+    font-size: var(--fs-2);
+    overflow-wrap: anywhere;
+    & > .icon {
+      flex: none;
+      margin-top: 2px;
+    }
+  }
+  .adm-backend__usage {
+    margin: 0;
+    color: var(--text-2);
+    font-size: var(--fs-2);
+  }
+  .adm-backend__actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: var(--space-2);
+    padding-top: var(--space-3);
+    border-top: 1px solid var(--line-faint);
+  }
+  .adm-test {
+    display: flex;
+    align-items: flex-start;
+    gap: var(--space-2);
+    margin: 0;
+    font-size: var(--fs-2);
+    overflow-wrap: anywhere;
+    & > .icon {
+      flex: none;
+      margin-top: 2px;
+    }
+  }
+  .adm-test--ok {
+    color: var(--accent);
+  }
+  .adm-test--fail {
+    color: var(--danger);
+  }
+  .adm-storage-note {
+    display: flex;
+    align-items: center;
+    gap: var(--space-2);
+  }
+
+  /* Kind chooser and the generated backend form (dialogs live outside the view). */
+  .adm-kinds {
+    display: grid;
+    gap: var(--space-2);
+  }
+  .adm-kind {
+    display: flex;
+    align-items: center;
+    gap: var(--space-3);
+    width: 100%;
+    padding: var(--space-3);
+    border: 1px solid var(--line);
+    border-radius: var(--r-row);
+    background: none;
+    text-align: left;
+    transition: border-color var(--dur-1) var(--ease), background var(--dur-1) var(--ease);
+    &:hover {
+      border-color: var(--line-strong);
+      background: var(--hover);
+    }
+  }
+  .adm-kind__icon {
+    flex: none;
+    color: var(--text-2);
+  }
+  .adm-kind__text {
+    flex: 1;
+    min-width: 0;
+    display: grid;
+    gap: 2px;
+  }
+  .adm-kind__label {
+    font-weight: 600;
+    font-size: var(--fs-2);
+  }
+  .adm-kind__desc {
+    color: var(--text-2);
+    font-size: 12px;
+  }
+  .adm-kind__chev {
+    flex: none;
+    color: var(--text-3);
+  }
+  .adm-backend-form {
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-4);
+  }
+  .adm-backend-form__fields {
+    padding-top: var(--space-4);
+    border-top: 1px solid var(--line-faint);
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .adm-content,
+    .adm-cta,
+    .adm-cta > .icon,
+    .adm-choice,
+    .adm-choice > input {
+      transition: none;
+    }
+  }
+}

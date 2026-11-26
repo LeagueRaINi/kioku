@@ -1,0 +1,844 @@
+<p align="center">
+  <img src="docs/banner.svg" alt="Kioku (記憶): self-hosted file sharing with verified, resumable uploads" width="100%">
+</p>
+
+Kioku is a self-hosted file sharing server. It is a single Rust binary (axum, tokio, SQLite) that embeds its own web interface: a dependency-free vanilla JavaScript single-page app plus a small WebAssembly BLAKE3 hasher. Users upload files and whole folders through the browser in chunks that are hashed on both ends, can resume interrupted uploads, and share files or folders through links with optional password, expiry and download limit; ShareX and scripts upload with personal tokens and get a link back. Administrators approve accounts, set quotas and limits, and decide where files are stored: on local disk, in Cloudflare R2, or in any S3-compatible object store.
+
+The name is Japanese: 記憶 (*kioku*) means "memory". In the upload view, uploads appear as neurons that light up once a file is stored and verified.
+
+## Features
+
+- **One binary, one data directory.** SQLite database (WAL mode) and locally stored files live under one directory. No Node tooling, no CDN, no external services required.
+- **Chunked, resumable uploads** of files and folders (drag and drop or file picker), with pause, resume, retry and cancel. Interrupted uploads continue where they stopped.
+- **End-to-end integrity checks.** Every chunk is BLAKE3-hashed in the browser (WASM, in Web Workers) and re-hashed by the server before it is stored; the server compares a root hash on completion, then re-reads the stored file in the background and computes a `sha256sum`-compatible SHA-256.
+- **Pluggable storage, managed in the UI.** Admin → Storage adds Cloudflare R2, S3-compatible buckets or extra local directories at runtime, tests the connection, and picks the default backend for new uploads. R2/S3 backends can let the bucket deliver downloads directly through short-lived signed links. Storage credentials are encrypted at rest with a master key that is not kept in the database.
+- **Accounts with admin approval**, roles (admin / user), per-user quotas, account disabling, password resets.
+- **Share links** for files and folders: optional password, expiry, download limit (file shares), folder browsing and ZIP download for recipients, no account needed.
+- **ShareX and upload tokens**: personal tokens for ShareX, `curl` and scripts, a downloadable `.sxcu` config, one-request uploads that return a direct file link (`/r/<token>/<name>`) or a share page link plus a deletion link.
+- **Previews**: images, video and audio in the browser (with Range support); text and source code with server-side syntax highlighting.
+- **Installable web app (PWA)**: install it on desktop or mobile, open the app shell offline, and send files from other apps with "Share → Kioku" (Chromium on Android and desktop).
+- **Docker / Podman ready**: distroless image running as non-root, read-only root filesystem, built-in health check command.
+
+## Contents
+
+- [Quick start](#quick-start)
+  - [Docker Compose](#docker-compose)
+  - [From source](#from-source)
+- [First steps](#first-steps)
+- [Accounts and roles](#accounts-and-roles)
+- [Configuration](#configuration)
+  - [Server options](#server-options)
+  - [Master key](#master-key)
+  - [Admin settings](#admin-settings)
+- [Storage backends](#storage-backends)
+  - [Backend types](#backend-types)
+  - [Cloudflare R2](#cloudflare-r2)
+  - [S3-compatible storage](#s3-compatible-storage)
+  - [Direct downloads](#direct-downloads)
+  - [Extra local directory](#extra-local-directory)
+- [Uploads and integrity](#uploads-and-integrity)
+- [Share links](#share-links)
+- [ShareX and upload tokens](#sharex-and-upload-tokens)
+- [Install as an app (PWA)](#install-as-an-app-pwa)
+- [Security model](#security-model)
+- [Deployment](#deployment)
+  - [Reverse proxy](#reverse-proxy)
+  - [Data directory and backups](#data-directory-and-backups)
+  - [Health check](#health-check)
+  - [Upgrading](#upgrading)
+- [Architecture](#architecture)
+  - [Adding a storage backend type](#adding-a-storage-backend-type)
+- [HTTP API](#http-api)
+- [Development](#development)
+- [Limitations](#limitations)
+
+## Quick start
+
+### Docker Compose
+
+The repository contains a `Dockerfile` and a `compose.yaml`. The image builds the WASM hasher and the server from source (linux/amd64 and linux/arm64) and runs on `gcr.io/distroless/cc-debian12:nonroot` as uid 65532.
+
+```bash
+cp .env.example .env        # optional; every value has a default
+docker compose up -d --build
+```
+
+Podman works the same way:
+
+```bash
+podman compose up -d --build
+```
+
+On first start, with an empty database, Kioku creates an admin account. Unless `KIOKU_ADMIN_PASSWORD` is set, its random password is printed once in the log:
+
+```bash
+docker compose logs kioku | grep -i password
+```
+
+Open <http://localhost:8080> and sign in as `admin` (or the name set in `KIOKU_ADMIN_USER`). The host port comes from `KIOKU_PORT` (default `8080`); it may include an address, e.g. `127.0.0.1:8080` when a reverse proxy runs on the same host.
+
+What the compose file sets up:
+
+- Named volume `kioku-data` mounted at `/data` (database, master key file, locally stored files). To bind-mount a host directory instead, it must be writable by uid 65532: `sudo chown -R 65532:65532 ./data` (rootless Podman: `./data:/data:U`).
+- `KIOKU_BIND=0.0.0.0:8080` and `KIOKU_DATA_DIR=/data` are pinned and override values from `.env`.
+- `read_only: true` root filesystem with a `tmpfs` at `/tmp`, `cap_drop: ALL`, `no-new-privileges`.
+- A health check running `kioku healthcheck`, and `SIGTERM` with a 30 s grace period for draining connections.
+
+### From source
+
+Prerequisites:
+
+- Rust 1.94 or newer (the `Dockerfile` notes that sqlx 0.9 needs it); the crate uses edition 2024.
+- A C toolchain for the bundled C dependencies (aws-lc-sys, SQLite, mimalloc). The Linux image installs `cmake`, `clang` and `libclang-dev` on top of the standard Rust image for this.
+- The WASM target is only needed if you rebuild the browser hasher; a prebuilt `web/assets/wasm/hasher.wasm` is checked in (see [Development](#development)).
+
+```bash
+cargo build --release
+./target/release/kioku
+```
+
+On Windows the binary is `target\release\kioku.exe`.
+
+The server listens on `0.0.0.0:8080` and stores everything in `./data` relative to the working directory. It reads an optional `.env` from the working directory (template: `.env.example`). On the first start with no users it creates the admin account `admin` and logs the generated password at `WARN` level:
+
+```text
+created admin account `admin` with generated password: …  (change it after logging in)
+```
+
+Set `KIOKU_ADMIN_PASSWORD` (8–256 characters) beforehand to choose the password instead. Both settings are only used while the database has no users at all.
+
+```bash
+./target/release/kioku --help      # all flags and their environment variables
+./target/release/kioku --version
+```
+
+## First steps
+
+1. **Sign in** at `/login` with the bootstrap admin, then change the password under **Account** (changing it signs out your other sessions).
+2. **Approve registrations.** By default visitors can register at `/register`, and new accounts stay *pending* until an admin approves them under **Admin → Users** (filter by *Pending*, then **Approve**). The same menu enables/disables accounts, switches roles, sets per-user quotas, resets passwords and deletes users. Registration and approval can be switched off in **Admin → Settings**.
+3. **Upload.** In **Files**, use **Upload files**, **Upload folder**, or drop files and folders onto the file list. Folder structure is recreated on the server. The upload panel shows progress per file and per folder, and offers pause, resume, retry and cancel. A file shows the status *verifying* until the server has re-checked the stored copy, then *verified*.
+4. **Organize.** Create folders, rename, move (to another folder or the root), delete, search by name, switch between list and grid view, sort by name, size, modified date or status. Folders can be downloaded as ZIP.
+5. **Share.** **Share…** on a file or folder creates a link `/s/<token>` with an optional expiry (1 day, 7 days, 30 days, never, or custom), password, and download limit (files only). For file shares without a password, **Copy direct link** copies the raw link `/r/<token>/<file name>`. **Shares** lists your links and lets you revoke them.
+6. **Preview.** **Preview** opens images, video, audio and text/code files in a dialog. **Details** shows the size, the SHA-256 checksum and the BLAKE3 root hash, and offers **Verify again**, which re-runs the at-rest check.
+7. **Storage (optional).** Under **Admin → Storage**, add R2, S3-compatible or extra local backends and choose the default for new uploads. See [Storage backends](#storage-backends).
+8. **ShareX (optional).** Under **Account → ShareX & upload tokens**, create an upload token and download the ShareX config. See [ShareX and upload tokens](#sharex-and-upload-tokens).
+
+## Accounts and roles
+
+| | Visitor | User | Admin |
+|---|---|---|---|
+| Open share links (`/s/<token>`, raw links `/r/<token>`), unlock with password, download, preview, ZIP | yes | yes | yes |
+| Register at `/register` (when *Allow registration* is on) | yes | – | – |
+| Browse, upload, organize, download and share **own** files and folders | – | yes | yes |
+| Create and revoke **own** upload tokens; upload through `POST /api/sharex/upload` | – | yes | yes |
+| See, download, preview, verify and delete **any** user's files (Admin → All files) | – | – | yes |
+| List and revoke **any** share (Admin → All shares) | – | – | yes |
+| Manage users: approve, enable/disable, role, quota, password reset, delete | – | – | yes |
+| Manage storage backends and server settings, view the dashboard | – | – | yes |
+
+Account states: `pending` (registered, cannot sign in yet), `active`, `disabled` (cannot sign in; existing sessions are revoked; upload tokens and share links of the user stop working). Usernames are 3–32 characters of `[A-Za-z0-9_.-]` (case-insensitive unique); passwords are 8–256 characters.
+
+Guards: admins cannot change their own role or status or delete themselves, and no change may leave the server without an active admin (`409 last_admin`). Deleting a user removes all of their files, folders, unfinished uploads, shares and upload tokens, including the stored data.
+
+Quotas count finished files plus the full size of uploads in progress (space is reserved when an upload starts). `0` means unlimited.
+
+## Configuration
+
+Configuration comes from three places:
+
+1. **Server options**: command-line flags or environment variables, read at startup.
+2. **Admin settings**: stored in the database, edited in **Admin → Settings**, applied immediately.
+3. **Storage backends**: stored in the database, managed in **Admin → Storage** (see [Storage backends](#storage-backends)).
+
+### Server options
+
+Precedence: command-line flag, then environment variable, then `.env` in the working directory (variables already set in the environment are not overridden by `.env`), then the default.
+
+| Flag | Environment variable | Default | Meaning |
+|---|---|---|---|
+| `--bind` | `KIOKU_BIND` | `0.0.0.0:8080` | Listen address (`ip:port`). Pinned to `0.0.0.0:8080` under compose. |
+| `--data-dir` | `KIOKU_DATA_DIR` | `./data` | Directory for the SQLite database, the default master key file and the files of the built-in local backend. Created if missing. Pinned to `/data` under compose. |
+| `--secure-cookies` | `KIOKU_SECURE_COOKIES` | `false` | Add the `Secure` attribute to cookies. Enable when users reach Kioku over HTTPS. Accepts boolean words such as `true`/`false`, `1`/`0`, `yes`/`no`. |
+| `--trusted-proxy-hops` | `KIOKU_TRUSTED_PROXY_HOPS` | `0` | Number of trusted reverse proxies in front (0–255). `0` ignores `X-Forwarded-For` and `X-Forwarded-Host`. See [Reverse proxy](#reverse-proxy). |
+| `--admin-user` | `KIOKU_ADMIN_USER` | `admin` | Username of the bootstrap admin, created only when the database has no users. 3–32 characters of `[A-Za-z0-9_.-]`. |
+| `--admin-password` | `KIOKU_ADMIN_PASSWORD` | random | Password of the bootstrap admin (8–256 characters). Empty or unset: a random 20-character password is generated and logged once. In `.env`, wrap values containing `$` or `#` in single quotes. |
+| – | `KIOKU_MASTER_KEY` | unset | Master key as 64 hex characters (32 bytes). Environment only. Takes precedence over the key file. See [Master key](#master-key). |
+| `--master-key-file` | `KIOKU_MASTER_KEY_FILE` | `<data-dir>/master.key` | File holding the master key (64 hex characters). Created with a random key if it does not exist. |
+| – | `RUST_LOG` | `info` | Log filter in `tracing` EnvFilter syntax, e.g. `debug` or `kioku=debug,tower_http=info`. |
+| – | `KIOKU_PORT` | `8080` | **compose only**: host port (optionally `address:port`) published for the container. |
+
+Subcommand:
+
+| Command | Meaning |
+|---|---|
+| `kioku healthcheck` | Sends `GET /api/health` to the server on this host (the configured bind port; `127.0.0.1` when bound to all interfaces). Exit code 0 when it answers `200` within 3 s, otherwise 1. Touches neither the database, the data directory nor the master key. |
+
+### Master key
+
+Storage backend credentials (for example the R2/S3 secret access key) must be presented to the provider, so they cannot be hashed like passwords. Kioku encrypts them with a **master key that is never stored in the database**:
+
+- Source, first match wins: `KIOKU_MASTER_KEY` (64 hex characters; an invalid value is a startup error), otherwise the key file from `--master-key-file` / `KIOKU_MASTER_KEY_FILE` (default `<data-dir>/master.key`).
+- If the key file does not exist, Kioku creates it with 32 random bytes (hex, trailing newline), with mode `0600` on Unix, and logs where it was written.
+- Every secret field of a storage backend is stored as `enc:v1:…`: XChaCha20-Poly1305 with a random nonce, under a subkey derived from the master key with BLAKE3 (`derive_key`), with the backend id and field name bound as associated data, so a value cannot be copied to another backend or field. Non-secret fields (bucket, endpoint, …) are stored in plain JSON.
+- The key used to sign share-unlock cookies is also derived from the master key.
+
+Generate a key yourself, for example to keep it out of the data directory and its backups:
+
+```bash
+openssl rand -hex 32
+```
+
+**If the master key is lost or changed:** the server still starts. Backends whose credentials can no longer be decrypted show the status *error* with the message "stored credentials cannot be decrypted (master key changed?) — re-enter them"; editing the backend in **Admin → Storage** and entering the credentials again repairs it. Files, users and shares are not affected. Visitors who had unlocked a password-protected share have to enter the password again, because existing unlock cookies no longer match.
+
+With the default settings under Docker, the key file is created inside the `/data` volume, i.e. it ends up in every backup of that volume. Set `KIOKU_MASTER_KEY` or point `KIOKU_MASTER_KEY_FILE` at a mounted secret to keep the key separate from the database.
+
+### Admin settings
+
+Stored in the `settings` table and edited in **Admin → Settings** (`GET`/`PUT /api/admin/settings`). Changes apply immediately without a restart.
+
+| Setting (API key) | UI label | Default | Valid range / meaning |
+|---|---|---|---|
+| `site_name` | Site name | `Kioku` | 1–64 printable characters. Shown in the header, page titles and on public share pages; also the name of the installed app (see [Install as an app (PWA)](#install-as-an-app-pwa)). |
+| `public_base_url` | Public URL (optional) | empty | Empty, or an `http(s)://host[:port]` URL without path, query or user info (a trailing slash is removed). Used as the base of the links returned to ShareX and API clients; when empty, the base is derived from the request (see [Links in the response](#links-in-the-response)). |
+| `registration_enabled` | Allow registration | on | Visitors can create an account at `/register`. |
+| `require_approval` | Require approval | on | New accounts start as `pending` until an admin approves them. |
+| `public_shares_enabled` | Public share links | on | Off: creating shares fails (`403 shares_disabled`) and every existing link answers 404 until re-enabled. |
+| `default_quota_bytes` | Default quota (GiB) | 50 GiB | Quota for users without a custom quota. `0` = unlimited. |
+| `max_file_size_bytes` | Maximum file size (GiB) | unlimited (`0`) | Largest single file. Independent of this, the chunk scheme caps files at 625 GiB (see [Uploads and integrity](#uploads-and-integrity)). |
+| `chunk_size_bytes` | Upload chunk size (MiB) | 8 MiB | 5–64 MiB, multiple of 1 MiB. Applies to new uploads. Keep it below your reverse proxy's request body limit. |
+| `upload_ttl_hours` | Abandoned upload expiry (hours) | 48 | 1–8760. Unfinished uploads without progress for this long are deleted (checked every 10 minutes). |
+| `session_ttl_hours` | Session lifetime (days) | 720 h (30 days) | 1–87600 hours; the UI edits it in days. Applies to new sign-ins; a session is not extended by activity. |
+| `max_share_days` | Maximum share lifetime (days) | unlimited (`0`) | 0–36500. When set, share links must expire within this many days, and links created without an expiry get the maximum. |
+
+## Storage backends
+
+A **backend type** (kind) is implemented in Rust: `local`, `r2` and `s3` ship today. A **backend** is a configured instance of a kind, stored in the `storage_backends` table and managed at runtime in **Admin → Storage**:
+
+- **Built-in backend** "Local disk" (id `local`) stores files in `<data-dir>/uploads` and `<data-dir>/blobs`. It always exists, cannot be deleted, and only its name can be changed.
+- **Add storage** shows a card per kind, then a form generated from the kind's field list (text, password-style secret, number, toggle, select), with required markers, placeholders, help texts and defaults. Values are validated on the server; unknown fields are rejected.
+- **Test connection** works both in the form (unsaved values) and on saved backends. It runs the same calls a real upload uses with a 4 KiB object under a random id: start upload, store a chunk, finish, read back whole and as a byte range, compare, delete. It reports the failing step with its error, or the total latency. The whole test is limited to 20 s.
+- **Set as default** chooses the backend for **new** uploads. Only an enabled backend whose status is *ok* can be the default; the default cannot be disabled or deleted.
+- **Files stay on the backend they were uploaded to.** Every file and upload records its backend id and is always read from there. Changing the default only affects new uploads. Nothing is ever moved between backends.
+- **Edit** changes the name, the connection settings or the enabled state; the live backend is rebuilt and swapped. Secret fields are never sent back to the browser: leave them empty to keep the stored value. Changing the connection settings of a backend that already holds files is allowed (e.g. key rotation), but the server does not copy data, so the new settings must reach the same objects.
+- **Disable** makes the backend's files unavailable (`503 storage_unavailable`) until it is enabled again.
+- **Delete** is only possible when no file and no upload in progress references the backend (`409 backend_in_use`, with the counts).
+- A backend whose configuration cannot be built at startup (unreachable directory, undecryptable credentials, …) is shown with status *error* and the reason; it does not prevent the server from starting.
+- Each backend panel shows usage: number of files, total bytes, uploads in progress.
+
+### Backend types
+
+| Kind | Label in the UI | Fields (key: meaning) |
+|---|---|---|
+| `local` | Local directory | `path` (required): absolute path on the server; created if missing. Uploads and finished files live in its `uploads/` and `blobs/` subdirectories, which must be on the same volume. |
+| `r2` | Cloudflare R2 | `account_id` (required), `bucket` (required), `access_key_id` (required), `secret_access_key` (secret, required), `jurisdiction` (`default` \| `eu` \| `fedramp`, default `default`), `prefix` (optional), `direct_downloads` (default on), `direct_link_ttl` (seconds, default `300`, 60–86400) |
+| `s3` | S3-compatible | `endpoint` (required, `http://` or `https://` URL without the bucket), `region` (default `us-east-1`), `bucket` (required), `access_key_id` (required), `secret_access_key` (secret, required), `prefix` (optional), `path_style` (default on), `direct_downloads` (default on), `direct_link_ttl` (seconds, default `300`, 60–86400) |
+
+Object keys in R2/S3 buckets are `<prefix><file id>`. Uploads use the multipart API with one part per chunk; parts can arrive out of order and concurrently, and the multipart session survives server restarts. Unfinished multipart uploads are aborted when an upload is cancelled or purged as abandoned.
+
+### Cloudflare R2
+
+What the form asks for, and where the values come from (as stated by the form's help texts):
+
+| Field | Where to find it |
+|---|---|
+| Account ID | Shown in the Cloudflare dashboard under R2 → Overview. Letters and digits only. |
+| Bucket | Name of an **existing** bucket; Kioku does not create buckets. |
+| Access key ID | From an R2 API token with *Object Read & Write* permission for the bucket. |
+| Secret access key | Shown once when the R2 API token is created. Stored encrypted (see [Master key](#master-key)). |
+| Jurisdiction | Must match the jurisdiction the bucket was created in (Default, European Union, FedRAMP). |
+| Key prefix | Optional, e.g. `kioku/` to share a bucket with other data. |
+
+Steps:
+
+1. In the Cloudflare dashboard, create the bucket and an R2 API token with Object Read & Write permission for it; note the access key ID and the secret access key.
+2. In Kioku open **Admin → Storage → Add storage → Cloudflare R2**, give the backend a name, fill in the fields above.
+3. Click **Test connection**. On success, **Add storage**, then **Set as default** if new uploads should go to R2.
+
+Kioku derives the endpoint itself: `https://<account_id>.r2.cloudflarestorage.com`, or `https://<account_id>.<jurisdiction>.r2.cloudflarestorage.com` for `eu` and `fedramp`, with region `auto` and path-style requests.
+
+### S3-compatible storage
+
+The `s3` kind targets Amazon S3 or any S3-compatible service (the UI names MinIO, Backblaze B2, Wasabi and Garage as examples).
+
+| Field | Notes |
+|---|---|
+| Endpoint URL | Base URL of the S3 API without the bucket name, e.g. `https://s3.us-east-1.amazonaws.com`. `http://` is allowed for servers on a private network. |
+| Region | Used to sign requests. Default `us-east-1`. |
+| Bucket | Name of an existing bucket. |
+| Access key ID / Secret access key | Credentials with read, write and delete access to the bucket. The secret is stored encrypted. |
+| Key prefix | Optional. |
+| Path-style requests | On (default): the bucket is addressed as `<endpoint>/<bucket>` (MinIO and most self-hosted servers). Off: virtual-hosted style, `<bucket>.<endpoint host>`. |
+
+Kioku deletes objects with single-object `DELETE` requests, so the service does not need to support bulk `DeleteObjects`.
+
+### Direct downloads
+
+R2 and S3-compatible backends have two more fields:
+
+| Field (key) | Default | Meaning |
+|---|---|---|
+| Direct downloads (`direct_downloads`) | on | Let the bucket deliver downloads directly (signed, short-lived links) instead of streaming them through this server. |
+| Direct link lifetime (seconds) (`direct_link_ttl`) | `300` | How long a signed download link stays valid: 60 to 86400 seconds. |
+
+With direct downloads on, Kioku checks access, share validity and download limits as usual, counts the download, and then answers with `302 Found` (`Cache-Control: no-store`) to a presigned `GET` URL of the bucket instead of streaming the bytes itself. This applies to:
+
+- downloads by owners and admins, including the inline image/video/audio previews (`/api/files/{id}/download`);
+- downloads and image/video/audio previews through share links without a download limit (`/api/public/shares/{token}/files/{file_id}/download`);
+- raw links `/r/<token>[/<file name>]`.
+
+The URL is signed locally (AWS SigV4 query signature, no request to the bucket) and carries signed `response-content-type` (the file's MIME type) and `response-content-disposition` overrides (`inline` for image/video/audio views, otherwise `attachment`, with the RFC 5987-encoded file name), so the bucket answers with the right headers although objects are stored without metadata. The bucket itself stays private.
+
+Still streamed through Kioku: ZIP downloads, text/code previews, the at-rest verification, downloads through shares with a download limit, files on local backends or on backends with direct downloads off, and answers Kioku gives itself (`304 Not Modified` for a matching `If-None-Match`, `416` for an unsatisfiable range).
+
+Things to know:
+
+- A signed link that was handed out stays valid until it expires (default 5 minutes, at most 24 hours), even if the share is revoked or expires, or the account is disabled in the meantime. Deleting the file removes the object, which ends its links as well.
+- Clients fetch from the bucket endpoint itself: `https://<account_id>.r2.cloudflarestorage.com` (or the jurisdiction variant) for R2, the configured endpoint for S3. Turn direct downloads off for an S3 endpoint that only the server can reach, e.g. an `http://` address on a private network.
+- The app's Content-Security-Policy lists the origins of these buckets in `img-src` and `media-src`, so previews can load from them. The web interface only follows the redirects with plain links and `<img>`/`<video>`/`<audio>` elements, so no CORS configuration is needed on the bucket.
+- **Test connection** does not exercise direct links, since they are signed without contacting the bucket.
+- Download traffic of these files no longer passes through Kioku or the reverse proxy in front of it.
+
+### Extra local directory
+
+The `local` kind stores files in another directory on the server, for example a second disk or a mounted network share. The path must be absolute; `uploads/` and `blobs/` are created below it and must be on the same filesystem, because finished uploads are renamed from one to the other.
+
+Under Docker the directory has to be mounted into the container and be writable by uid 65532; enter the **container** path in the form. For example, in `compose.yaml`:
+
+```yaml
+    volumes:
+      - kioku-data:/data
+      - /mnt/disk2/kioku:/srv/kioku-disk2
+```
+
+```bash
+sudo chown -R 65532:65532 /mnt/disk2/kioku
+```
+
+Then add a *Local directory* backend with the path `/srv/kioku-disk2`.
+
+## Uploads and integrity
+
+Uploads are split into fixed-size chunks that are hashed in the browser, re-hashed by the server before they are stored, tied together by a root hash, and finally re-read from storage once more. Uploads through the ShareX endpoint are chunked and hashed by the server alone; see [Upload endpoint](#upload-endpoint).
+
+- **Chunk size.** On `POST /api/uploads` the server picks the chunk size: the *Upload chunk size* setting (default 8 MiB), doubled until the file needs at most 10,000 chunks (the S3/R2 multipart part limit). If that would exceed 64 MiB the upload is refused (`413 file_too_large`), which caps a single file at 10,000 × 64 MiB = 625 GiB. Every chunk has exactly the chunk size except the last; a zero-byte file has no chunks.
+- **Chunk hash.** BLAKE3 (32-byte output) of the chunk, as lowercase hex. The browser computes it in a pool of 2–4 Web Workers running the WASM hasher from `crates/hasher` and sends it in the `X-Chunk-Hash` header of `PUT /api/uploads/{id}/chunks/{index}`.
+- **In transit.** The server buffers the chunk in memory, checks its length (`400 invalid_chunk`) and its BLAKE3 hash (`422 chunk_hash_mismatch`) **before anything reaches storage**. Memory for buffered chunks is bounded to 512 MiB across all uploads; a request that cannot get memory within 60 s gets `503 server_busy`. Each user may have 8 chunk requests in flight (more get `429`, which the client retries), and a chunk body that stalls for 30 s is dropped (`408 chunk_timeout`).
+- **Root hash.** BLAKE3 over the concatenation of the raw 32-byte chunk digests in index order (BLAKE3 of empty input for zero chunks). On `POST /api/uploads/{id}/complete` the server derives it from the chunk hashes it recorded and compares it with the browser's (`422 root_hash_mismatch`); missing chunks give `409 incomplete_upload`. The completed file starts with status `verifying`. If the name is already taken in the target folder, it is stored as `name (1).ext`, `name (2).ext`, …
+- **At rest.** A background pass reads the stored object back from its backend, recomputes the chunk hashes and the root hash, compares it with the recorded root hash, and computes the whole-file **SHA-256** in the same pass. The file becomes `verified` or `corrupt`. Two passes run at a time. A pass that fails with an error (for example an unreachable backend) is retried after 5 s, 30 s and 120 s; after that the file stays `verifying` and is picked up again by **Verify again** or at the next start, when all files still `verifying` are re-queued.
+- **Effects of the status.** Owners and admins cannot download a `corrupt` file (`409 file_corrupt`) and folder ZIPs skip it. Share links serve only `verified` files.
+- **Resume.** The browser remembers the upload id for each file (by target folder, relative path, size and modification time) in `localStorage` for 7 days. When the same file is added again, for example after a reload or a network failure, it asks the server which chunks it already holds (`GET /api/uploads/{id}` → `received`) and sends only the missing ones; chunks already on the server are only hashed locally, because the root hash needs every digest. The server keeps an unfinished upload until it has made no progress for *Abandoned upload expiry* hours (default 48). Failed requests are retried with exponential backoff.
+
+The SHA-256 is shown in the file details and on share pages, so recipients can check a download with `sha256sum`.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant B as Browser
+    participant W as Hash workers (WASM)
+    participant S as Kioku server
+    participant St as Storage backend
+    B->>S: POST /api/uploads (path, size)
+    S->>St: begin_upload
+    S-->>B: 201 upload id, chunk_size, chunk_count, received
+    loop every chunk the server does not have yet
+        B->>W: chunk bytes
+        W-->>B: BLAKE3 digest
+        B->>S: PUT /api/uploads/{id}/chunks/{index} + X-Chunk-Hash
+        S->>S: check length and BLAKE3, reject on mismatch
+        S->>St: put_chunk
+        S-->>B: 204 No Content
+    end
+    B->>S: POST /api/uploads/{id}/complete (root_hash)
+    S->>S: derive root hash from stored chunk hashes and compare
+    S->>St: finish_upload
+    S-->>B: 200 file, status verifying
+    Note over S,St: background at-rest pass
+    S->>St: read the stored object
+    S->>S: chunk hashes, root hash, SHA-256
+    B->>S: GET /api/files/{id} until verified or corrupt
+```
+
+## Share links
+
+- A share points to exactly one file or one folder of the owner. The link is `/s/<token>` with a random 128-bit token (32 hex characters). It works without an account.
+- **Raw links** `/r/<token>` and `/r/<token>/<file name>` (the name part is cosmetic) serve the file of a **file** share directly, e.g. for embedding or for ShareX. The share dialog and the share list offer them as **Copy direct link** for file shares without a password. They follow the same validity and counting rules as share downloads; a password-protected share redirects to its page `/s/<token>`, a folder share answers 404, and a file that is not verified yet answers `409 file_not_verified`. Images, video and audio are sent inline, everything else as a download.
+- **Password** (optional, up to 256 characters): stored as an Argon2id hash. A correct password sets an `HttpOnly` unlock cookie `kioku_share_<share id>` for 24 hours, a BLAKE3 keyed MAC over the share id and its password hash. Unlock attempts are rate-limited per share and client IP.
+- **Expiry** (optional): bounded by *Maximum share lifetime* when that setting is non-zero.
+- **Download limit** (optional, file shares only): every request to a limited share counts and is served as a whole file (no byte ranges), and previews are disabled, so the limit cannot be bypassed with partial requests. The count is incremented atomically and given back if the response cannot be produced.
+- **Folder shares** let recipients browse the subtree, preview and download single files, and download the folder or a subfolder as ZIP. Each file download and each ZIP download counts against the share's download counter; range requests that start after the first byte (resumed downloads, media seeking) do not.
+- A share answers 404 when it is unknown, expired, used up, when its owner is no longer active, or while public shares are disabled.
+- Only `verified` files are served through shares; ZIPs of shared folders contain only verified files.
+
+## ShareX and upload tokens
+
+Personal upload tokens let [ShareX](https://getsharex.com/), `curl`, scripts and other tools upload one file per request and get a link back. A token can do nothing else: it authenticates only `POST /api/sharex/upload`, not the rest of the API or the web interface.
+
+### Upload tokens
+
+Tokens are managed by each user under **Account → ShareX & upload tokens** (`/api/auth/tokens`).
+
+| Option | Values | Meaning |
+|---|---|---|
+| Name | 1–64 characters | Label in the token list. |
+| Target folder | one of your folders, or the default | Where uploads land. Default: the folder `ShareX` in your root, created on first use. If the chosen folder is deleted later, uploads go to the default again. |
+| Link type | Direct file link (`raw`) or Share page (`page`) | Which link the response returns as `url`, i.e. what ShareX copies after an upload. Both are always returned as `raw_url` and `page_url`. |
+| Link expiry | Never, or after N days (1–36500) | Expiry of the share link created for each upload. When *Maximum share lifetime* is set, it caps this value and also applies when the token says never. |
+
+- The secret has the form `kioku_` followed by 40 hex characters. It is shown **once**, right after creation; the database stores only its BLAKE3 hash.
+- Each user can hold up to 20 tokens (`409 too_many_tokens`).
+- The list shows each token's folder, link type, link expiry, creation date and last use (updated at most once a minute).
+- **Revoke** deletes the token immediately. Links it already created keep working.
+
+### Setting up ShareX
+
+1. In Kioku, open **Account → ShareX & upload tokens → New token**, choose name, target folder, link type and link expiry, and click **Create token**.
+2. Copy the secret if you need it elsewhere, then click **Download ShareX config**. The browser saves `<site name>.sxcu`; it contains the secret, so treat it like a password.
+3. Double-click the downloaded file, or in ShareX open **Destinations → Custom uploader settings → Import**.
+4. Make it the active destination: the config registers itself as image, text and file uploader; select it in ShareX's custom uploader settings, and choose the custom uploader under **Destinations** for images, text and files.
+
+The generated config (the secret and addresses are filled in):
+
+```json
+{
+  "Version": "17.0.0",
+  "Name": "<site name>",
+  "DestinationType": "ImageUploader, TextUploader, FileUploader",
+  "RequestMethod": "POST",
+  "RequestURL": "https://files.example.com/api/sharex/upload",
+  "Headers": { "Authorization": "Bearer kioku_<40 hex characters>" },
+  "Body": "MultipartFormData",
+  "FileFormName": "file",
+  "URL": "{json:url}",
+  "DeletionURL": "{json:deletion_url}",
+  "ErrorMessage": "{json:error.message}"
+}
+```
+
+`RequestURL` is built from the address of the browser tab in which the token was created. If you manage Kioku through an internal address, create the token through the public one, or edit `RequestURL` in the file.
+
+### Upload endpoint
+
+`POST /api/sharex/upload` with `Authorization: Bearer kioku_…` and a `multipart/form-data` body. The part named `file` is the upload; if no part has that name, the first part with a file name is used, and other parts are ignored. The token dialog shows a ready-made command:
+
+```bash
+curl -H "Authorization: Bearer kioku_<40 hex characters>" -F "file=@shot.png" https://files.example.com/api/sharex/upload
+```
+
+Response `201 Created` (abridged; `file` is the complete File object, as in the rest of the API):
+
+```json
+{
+  "url": "https://files.example.com/r/<share token>/shot.png",
+  "raw_url": "https://files.example.com/r/<share token>/shot.png",
+  "page_url": "https://files.example.com/s/<share token>",
+  "deletion_url": "https://files.example.com/api/sharex/delete/<deletion token>",
+  "file": { "id": "<file id>", "name": "shot.png", "status": "verified", "sha256": "<hex>" }
+}
+```
+
+What happens on the server:
+
+- **Storage and integrity.** The client sends no hashes, so the server cuts the incoming stream into chunks of the *Upload chunk size* (with a `Content-Length` the size is chosen as for browser uploads), BLAKE3-hashes each chunk, and stores it on the default backend under the same memory budget as browser uploads, without buffering the whole file. Completion works exactly like a browser upload: root hash from the chunk hashes, status `verifying`, at-rest verification with SHA-256. The in-transit comparison with a client-side hash does not exist for this endpoint; use HTTPS.
+- **Limits.** *Maximum file size* and the user's quota are checked up front from `Content-Length` (when present) and again as bytes arrive; a file may have at most 10,000 chunks. Each upload occupies one of the user's 8 concurrent upload slots.
+- **Name and folder.** The file name is the last path component of the part's file name, with control characters removed and shortened to 255 characters (keeping an extension of up to 16 characters); without a usable name it becomes `upload-<file id>`. Names already taken in the target folder get the usual ` (1)` suffix. The MIME type is derived from the name.
+- **Link.** The server creates a share without password and without download limit, with the token's link expiry. Public shares must be enabled. If the share cannot be created, the uploaded file is deleted again.
+- **Verification wait.** The response waits up to 20 s for the at-rest verification; `file.status` tells whether it finished. Until a file is `verified`, its links answer `409 file_not_verified`.
+
+Errors use the normal JSON shape `{"error":{"code":"…","message":"…"}}`; the ShareX config shows `error.message`.
+
+| Status | Code | Cause |
+|---|---|---|
+| 400 | `invalid_multipart` | The body is not valid `multipart/form-data` (some multipart failures use another 4xx status with the same code). |
+| 400 | `missing_file` | No file part in the request. |
+| 401 | `unauthorized` | Missing, malformed, unknown or revoked token, or the account is not active. |
+| 403 | `shares_disabled` | *Public share links* is off. |
+| 403 | `bad_origin` | The request carries an `Origin` header of another site (browser JavaScript from elsewhere). |
+| 408 | `chunk_timeout` | No data arrived for 30 s. |
+| 413 | `file_too_large` | Over *Maximum file size*, or more than 10,000 chunks. |
+| 413 | `quota_exceeded` | Not enough quota left. |
+| 429 | `too_many_requests` | All 8 upload slots of the user are busy. |
+| 503 | `server_busy`, `storage_unavailable` | No chunk memory available within 60 s; the default backend is unavailable. |
+
+### Links in the response
+
+All links in the response start with the **Public URL** setting (`public_base_url`). When it is empty, the base is derived from the request: the scheme from `X-Forwarded-Proto` when `KIOKU_TRUSTED_PROXY_HOPS` > 0, otherwise `https` if `KIOKU_SECURE_COOKIES=true`, else `http`; the host from `X-Forwarded-Host` (with trusted proxies) or `Host`. Set the Public URL when the server cannot see its public address.
+
+- `raw_url`: the raw link `/r/<share token>/<file name>` (see [Share links](#share-links)).
+- `page_url`: the share page `/s/<share token>`.
+- `deletion_url`: `/api/sharex/delete/<deletion token>`. Opening it shows a confirmation page with the file name, its size and a **Delete** button; confirming deletes the file (stored data included) together with its share. It works without signing in, so anyone holding the URL can delete the file. The deletion token is 48 hex characters and stored only as a BLAKE3 hash; the link stops working once the share is revoked or the file is deleted. The pages are self-contained HTML with `Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; form-action 'self'`, `Cache-Control: no-store` and `noindex`.
+
+## Install as an app (PWA)
+
+Kioku is a Progressive Web App: browsers that support it can install it like a native app with its own window and icon. Everything here is feature-detected; where a feature is missing (no service worker, no install support, private mode), the web interface works as usual.
+
+**Requirement: a secure context.** Service workers and installation only work over HTTPS, or on `http://localhost` / `http://127.0.0.1`. Opened over plain HTTP on a LAN address, Kioku does not register its service worker and cannot be installed.
+
+- **Manifest.** `GET /manifest.webmanifest` is generated by the server (`application/manifest+json`, `Cache-Control: no-cache`): `name` is the *Site name* setting and `short_name` its first 12 characters; the app starts at `/files` with scope `/`, opens as a standalone window, and has PNG icons (192 and 512 px, plus a 512 px maskable icon in `web/assets/img/icons/`) and the SVG favicon, plus the shortcuts *Files* and *Shares*. `index.html` links the manifest and an `apple-touch-icon` for iOS home-screen icons.
+- **Install button.** When the browser offers installation and Kioku is not already running as an installed app, the user menu shows **Install app**. Browsers without an install prompt use their own menu instead (e.g. *Add to Home Screen* on iOS).
+- **Service worker** (`GET /sw.js`, served from the root path with `Service-Worker-Allowed: /` so its scope is the whole site). It caches the **app shell only**: page navigations, `/assets/*`, the manifest and `/api/preview/theme.css` are fetched network-first, successful responses are stored in the cache `kioku-shell-v1`, and the cache answers only when the network fails. All other requests pass through untouched: every other `/api/*` call, raw links `/r/*`, downloads, Range requests and anything that is not a `GET`. **API data and file contents are never cached.** Old caches are deleted when a new service worker activates.
+- **Offline.** Without a connection the app shell still opens (navigations fall back to the cached `index.html`), and a banner says "You're offline — changes will resume when the connection is back". It is driven by the browser's online/offline events and by API calls that fail at the network level; lists and actions that need the server show their error states until the connection returns.
+- **Share target.** The manifest registers Kioku as a target of the system share sheet ("Share → Kioku") for files, text and links. This works with Chromium-based browsers on Android and desktop once the app is installed; iOS does not support web share targets. The share arrives as `POST /share-target` (multipart). The service worker stores each shared file in the cache `kioku-share-target`; shared text, links and titles without files become one `shared-<date-time>.txt` file. It then redirects to `/files?shared=1`, where the Files view (after sign-in, if needed) takes the files out of that cache, queues them as normal uploads into your root folder (chunked, hashed and verified like any other upload) and shows "N shared items added to uploads". If no service worker is active, the server answers `POST /share-target` with `303 See Other` to `/files` and the shared content is not uploaded.
+- **App badge.** While uploads are running, the number of busy uploads is shown on the app icon (where the platform supports app badges) and cleared when they finish.
+- **Native share.** The share dialog and the Shares list offer **Share…** next to the copy buttons when the browser supports the Web Share API; it opens the system share sheet with the link.
+
+Behind a reverse proxy, `/manifest.webmanifest`, `/sw.js` and `/share-target` must reach Kioku at the root path like every other route; Kioku uses absolute paths (`/assets/…`, `/api/…`) and cannot be served under a sub-path.
+
+## Security model
+
+- **Passwords.** Argon2id (argon2 crate defaults) for account and share passwords, computed off the async threads with the number of concurrent hashes bounded by the CPU count. Logins for unknown usernames verify against a dummy hash so timing does not reveal whether an account exists.
+- **Sessions.** Cookie `kioku_session` with a random 256-bit token (`HttpOnly`, `SameSite=Lax`, `Path=/`, plus `Secure` with `KIOKU_SECURE_COOKIES=true`). The database stores only the BLAKE3 hash of the token. Sessions expire after *Session lifetime* (fixed at sign-in); expired sessions are purged hourly. Changing your password revokes your other sessions; an admin disabling an account or resetting its password revokes all of its sessions.
+- **Upload tokens.** `kioku_` + 160 random bits, shown once and stored as a BLAKE3 hash. They authenticate only `POST /api/sharex/upload`; every other endpoint ignores them. A token is checked against its owner's account on each request, so tokens of disabled accounts are rejected; password changes and resets do not touch tokens. Users revoke their own tokens in **Account**; deleting a user deletes them. Admins have no view of other users' tokens: to cut a user off, disable the account. ShareX deletion links (48 hex characters, stored hashed) delete their file without sign-in and should be kept private.
+- **Approval flow.** Registration never creates a session. With *Require approval* on, new accounts are `pending` and cannot sign in (`403 account_pending`) until an admin approves them. Only `active` accounts are authenticated on each request, so disabling an account takes effect immediately.
+- **Cross-site requests.** Besides `SameSite=Lax`, every state-changing `/api/` request whose `Origin` header does not match the request host is rejected with `403 bad_origin`. `Origin: null` is accepted only together with `Sec-Fetch-Site: same-origin`. Requests without an `Origin` header, such as those from ShareX or `curl`, pass this check.
+- **Rate limits** (in memory, keyed by client IP; IPv6 addresses grouped by /64):
+
+  | Action | Key | Burst | Refill |
+  |---|---|---|---|
+  | Login | IP | 30 | 1 every 10 s |
+  | Login | IP + username | 10 | 1 every 30 s |
+  | Registration | IP | 10 | 1 every 30 s |
+  | Share unlock | share token + IP | 10 | 1 every 30 s |
+  | Chunk uploads and ShareX uploads | user | 8 concurrent requests | – |
+
+- **Secrets at rest.** Storage credentials are encrypted with the master key (see [Master key](#master-key)) and are never returned by the API: the admin API reports only which secret fields are set. Back up and protect the master key separately from the database.
+- **User content isolation.** Downloads served by Kioku carry `Content-Security-Policy: sandbox; default-src 'none'; style-src 'unsafe-inline'` and `X-Content-Type-Options: nosniff`, and are sent as `Content-Disposition: attachment` unless an inline view of an image, video or audio file was requested. An uploaded HTML or SVG file therefore cannot run script in the application's origin. Downloads redirected to a bucket ([Direct downloads](#direct-downloads)) are served from the bucket's own origin, with the content type and disposition fixed by the signed URL (inline only for image, video and audio). MIME types are derived from the file name on the server, never taken from the client. Text previews are HTML-escaped and syntax-highlighted on the server.
+- **Application headers.** The app, its assets and the service worker are served with `Content-Security-Policy: default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'; img-src 'self' data: blob:; media-src 'self' blob:; style-src 'self' 'unsafe-inline'; manifest-src 'self'; frame-ancestors 'none'`, where `img-src` and `media-src` additionally list the origins of R2/S3 backends with direct downloads on. Every response carries `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer` (the ShareX deletion confirmation page uses `same-origin`) and `X-Frame-Options: DENY`. The frontend builds the DOM through text nodes and loads scripts, styles and data only from its own origin; images and media may come from those buckets. `POST /share-target` lies outside `/api/`, needs no sign-in and ignores its body; only the service worker reads shared content, inside the browser.
+- **Storage object ids** are server-generated (UUID v7 as 32 hex characters); nothing client-supplied becomes a file path or object key.
+- **Out of scope.** Kioku speaks plain HTTP. TLS, HTTP-level access restrictions and DDoS protection belong in a reverse proxy or CDN in front of it. There is no virus scanning and no end-to-end encryption: files are stored as uploaded, and the server (and the storage provider) can read them.
+
+## Deployment
+
+### Reverse proxy
+
+Put Kioku behind a TLS-terminating reverse proxy (nginx, Caddy, Traefik, Cloudflare, …) and set:
+
+- `KIOKU_SECURE_COOKIES=true`, so cookies are only sent over HTTPS.
+- `KIOKU_TRUSTED_PROXY_HOPS` to the number of proxies in front, e.g. `1` for one proxy, `2` for Cloudflare plus your own proxy. The client IP used for rate limiting and stored with sessions is then the `X-Forwarded-For` entry that many positions from the right, and `X-Forwarded-Host` is used for the `Origin` check. With the default `0` every client appears to come from the proxy's address, so all clients share one rate-limit bucket.
+- Pass the original `Host` header (or `X-Forwarded-Host` with hops > 0); otherwise state-changing requests fail with `403 bad_origin`.
+- Allow request bodies at least as large as the chunk size. Chunk requests are never larger than the chunk size the server chose, which is the *Upload chunk size* setting (default 8 MiB) or, for files above 10,000 chunks, a doubled value up to 64 MiB. A body limit of 64 MiB covers every browser upload; 64 MiB is also below Cloudflare's 100 MB request body limit, so browser uploads of any size work through Cloudflare.
+- ShareX and other `POST /api/sharex/upload` requests send the **whole file in one request body**, so the proxy's body limit (and Cloudflare's 100 MB limit) is the largest file they can upload. The response is sent after the upload is stored and verified (or after at most 20 s of waiting), so allow for that in proxy timeouts.
+- Set `X-Forwarded-Proto` (with trusted proxy hops) or the **Public URL** setting, so links returned to ShareX use the public scheme and host.
+- Files on R2/S3 backends with [direct downloads](#direct-downloads) on are downloaded from the bucket; only the redirect passes through the proxy.
+
+Example nginx server block:
+
+```nginx
+server {
+    listen 443 ssl;
+    server_name files.example.com;
+    # ssl_certificate / ssl_certificate_key …
+
+    client_max_body_size 64m;
+
+    location / {
+        proxy_pass http://127.0.0.1:8080;
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+    }
+}
+```
+
+with `KIOKU_TRUSTED_PROXY_HOPS=1` and `KIOKU_SECURE_COOKIES=true`.
+
+### Data directory and backups
+
+```text
+<data-dir>/
+├── kioku.db                  SQLite database (WAL mode; kioku.db-wal / -shm next to it)
+├── master.key                master key, unless KIOKU_MASTER_KEY or another key file is used
+├── uploads/<id>.part         built-in backend: uploads in progress, preallocated to the final size
+└── blobs/<id[0..2]>/<id>     built-in backend: finished files, sharded by the first two id characters
+```
+
+Extra local backends use the same `uploads/` and `blobs/` layout below their own path. R2/S3 backends store finished files as `<prefix><id>` in their bucket. File ids are 32-hex UUID v7 values; an upload's id becomes the file's id.
+
+The database holds users, sessions, upload token hashes, settings, folders, file metadata, shares and the storage backend configuration, so it and the stored files belong together. A consistent backup:
+
+1. Stop the server (or copy the database with SQLite's online backup, e.g. the `sqlite3` CLI's `.backup` command, while it runs).
+2. Back up `kioku.db` together with the `-wal` file if present, and `blobs/` (and the directories of extra local backends). `uploads/` only holds unfinished uploads.
+3. Back up the master key **separately**. Without it, the storage credentials in the database must be re-entered after a restore. Anyone holding both the database and the key can decrypt the storage credentials.
+4. Objects in R2/S3 buckets are not covered by this; use the provider's tools.
+
+### Health check
+
+`GET /api/health` returns `200 {"status":"ok"}` when the database answers and `503 {"status":"unavailable"}` otherwise. `kioku healthcheck` probes it from the same host and exits with 0 or 1; the image and `compose.yaml` use it as their health check (every 30 s, 5 s timeout, 3 retries, 10 s start period).
+
+Podman builds images in OCI format by default, which drops the image's `HEALTHCHECK` (it prints a warning). `compose.yaml` defines the check itself, so containers started through compose are monitored either way; for a plain `podman run`, build with `podman build --format docker -t kioku .` to keep it.
+
+### Upgrading
+
+Replace the source tree with the new version, then rebuild and restart:
+
+```bash
+docker compose up -d --build
+```
+
+or `cargo build --release` and restart the binary. Database migrations from `migrations/` are applied automatically at startup. On `SIGTERM` (Unix) or Ctrl-C the server stops accepting connections and drains open ones; transfers still running when the compose grace period (30 s) ends are cut off, and interrupted uploads can be resumed afterwards.
+
+## Architecture
+
+```text
+browser SPA (web/)  ── JSON API + chunk PUTs ──►  axum router (src/)  ──►  SQLite (sqlx, WAL)
+  views, upload engine, WASM BLAKE3 workers         auth · files · upload · shares · admin · storage
+                                                                     │
+                                                                     ▼
+                                               Storage registry: local disk │ R2 │ S3-compatible
+```
+
+All `/api/*` routers, the raw links `/r/{token}` and `/r/{token}/{filename}`, and the PWA routes `/manifest.webmanifest`, `/sw.js` and `POST /share-target` are merged into one axum `Router`; every other `GET` falls back to `web/index.html` (history routing), and `/assets/*` serves the embedded files. A global middleware (`web::guard`) performs the `Origin` check and adds the security headers; the app's CSP is computed per response because it includes the direct-download bucket origins.
+
+<details>
+<summary><strong>Module map: <code>src/</code></strong></summary>
+
+| Path | Responsibility |
+|---|---|
+| `main.rs` | Startup: `.env`, config, data directories, database, bootstrap admin, master key, storage, router, background tasks, graceful shutdown; `healthcheck` subcommand. |
+| `config.rs` | Command-line flags and environment variables (clap), validation, data directory paths. |
+| `crypto.rs` | `MasterKey`: loading, BLAKE3 key derivation, `seal`/`open` (XChaCha20-Poly1305). |
+| `db.rs` | SQLite pool (WAL, `synchronous=NORMAL`, 5 s busy timeout, foreign keys, 8 connections), migrations, bootstrap admin. |
+| `settings.rs` | `Settings` (admin settings): defaults, validation, partial updates, persistence. |
+| `state.rs` | `AppState`: database pool, config, rate limiter, storage, transfer state, cached settings. |
+| `error.rs` | `AppError` / `AppResult`; JSON error body `{"error":{"code","message"}}`. |
+| `models.rs` | Row types for users, folders, files, shares, upload tokens (`ApiTokenRow`). |
+| `util.rs` | Time, UUID v7 ids, random tokens. |
+| `web.rs` | Embedded assets (rust-embed), SPA fallback, `/api/health`, CSP (with direct-download origins), security headers, `Origin` check. |
+| `zip.rs` | Streamed, uncompressed ZIP of a folder subtree; classic format when it fits, ZIP64 otherwise. |
+| `auth/` | `extract.rs` (`AuthUser`, `AdminUser`, `ClientIp`), `handlers.rs` (register, login, logout, me, password), `api_tokens.rs` (upload token management, `TokenUser` bearer extractor, `public_base_url`), `password.rs` (Argon2id), `session.rs` (cookies, session purge), `limiter.rs` (governor rate limits). |
+| `admin/` | Dashboard statistics, user management, settings endpoints. |
+| `files/` | `mod.rs` (listing, search, folders, file metadata, moves, deletes, admin file list), `serve.rs` (downloads with Range/ETag, or a redirect to a direct download URL), `preview.rs` (syntect highlighting, theme CSS). |
+| `upload/` | `mod.rs` (upload sessions, chunk receipt and hashing, completion, quota, purge of abandoned uploads), `sharex.rs` (`POST /api/sharex/upload`: server-side chunking and hashing of multipart uploads), `verify.rs` (at-rest verification and SHA-256). |
+| `shares/` | `mod.rs` (share management, upload shares with deletion tokens, owner folder ZIP), `public.rs` (public share endpoints, raw links, unlock cookie, download counting), `sharex.rs` (deletion confirmation pages). |
+| `storage/` | `mod.rs` (`Storage` registry, `Backend` trait, `BuildCtx`, `DirectOpts`), `kind.rs` (`Kind`, `Field`, `FieldKind`, `KINDS`, validation, secret masking and encryption), `api.rs` (admin API), `probe.rs` (connection test), `local.rs`, `s3.rs` (R2 + S3, presigned direct download URLs). |
+
+</details>
+
+<details>
+<summary><strong>Module map: <code>web/</code>, <code>crates/</code>, <code>migrations/</code></strong></summary>
+
+| Path | Responsibility |
+|---|---|
+| `web/index.html` | SPA document; links the manifest and the `apple-touch-icon`. |
+| `web/sw.js` | Service worker: network-first app-shell cache, share-target intake. Served at `/sw.js`. |
+| `web/assets/js/pwa.js` | Service worker registration, offline banner, install prompt, app badge, native share, reading shared files. |
+| `web/assets/js/app.js` | Entry point: theme, session bootstrap, routes, shell. |
+| `web/assets/js/router.js`, `api.js`, `session.js`, `state.js` | History router with lazily loaded views, JSON API client, sign-in/out transitions, global state and event bus. |
+| `web/assets/js/dom.js`, `format.js`, `icons.js`, `theme*.js`, `effects.js` | DOM builder (text nodes only), formatting, icons, light/dark theme, pointer effects. |
+| `web/assets/js/components/` | Dialogs, menus, toasts, windowed list, preview dialog, share dialog, folder picker, app shell, background, `api-tokens.js` (upload tokens, `.sxcu` and `curl` generation). |
+| `web/assets/js/views/` | One module per page: files, shares, account, login, register, public share, admin dashboard/users/files/shares/storage/settings. |
+| `web/assets/js/upload/` | `engine.js` (upload queue, retries, resume), `hash-pool.js` + `hash-worker.js` (WASM BLAKE3 workers), `sources.js` (file inputs, drag and drop), `panel.js` (upload panel), `network.js` (canvas view of uploads as a network of neurons that light up when verified). |
+| `web/assets/css/` | Stylesheets. |
+| `web/assets/img/` | `favicon.svg`; `icons/` with the PWA and Apple touch icons. |
+| `web/assets/wasm/hasher.wasm` | Built from `crates/hasher` (checked in). |
+| `crates/hasher` | `kioku-hasher`: `cdylib` for `wasm32-unknown-unknown` exporting `memory`, `alloc`, `dealloc`, `hash`; depends only on `blake3`. |
+| `migrations/0001_init.sql` | Database schema. |
+| `migrations/0002_api_tokens.sql` | `api_tokens` table; `shares.delete_token_hash` for ShareX deletion links. |
+
+</details>
+
+### Adding a storage backend type
+
+A backend type is one module implementing `Backend`, one `Kind` descriptor, and one entry in `KINDS`. Validation, secret masking and encryption, the connection test and the admin form are generic over `Kind`/`Field`; neither the rest of the server nor the frontend needs changes.
+
+1. **Implement the trait** (`src/storage/mod.rs`) in a new module, e.g. `src/storage/webdav.rs`:
+
+   ```rust
+   #[async_trait::async_trait]
+   pub trait Backend: Send + Sync + 'static {
+       async fn begin_upload(&self, id: &str, size: u64) -> AppResult<Option<String>>;
+       async fn put_chunk(&self, id: &str, session: Option<&str>, index: u32, offset: u64, data: Bytes) -> AppResult<Option<String>>;
+       async fn finish_upload(&self, id: &str, session: Option<&str>, parts: Vec<Option<String>>) -> AppResult<()>;
+       async fn abort_upload(&self, id: &str, session: Option<&str>) -> AppResult<()>;
+       async fn read(&self, id: &str, range: Option<Range<u64>>) -> AppResult<ByteStream>;
+       async fn delete(&self, id: &str) -> AppResult<()>;
+       fn local_path(&self, _id: &str) -> Option<PathBuf> { None }
+       async fn direct_url(&self, _id: &str, _opts: DirectOpts<'_>) -> AppResult<Option<String>> { Ok(None) }
+       fn direct_origin(&self) -> Option<String> { None }
+   }
+   ```
+
+   Contract: `begin_upload` may return a session token (persisted as `uploads.backend_upload_id`, e.g. a multipart upload id). `put_chunk` must accept chunks concurrently and out of order and may be repeated for the same index (last write wins); it may return a part id (persisted per chunk). `finish_upload` receives all part ids in index order and must handle zero-byte objects. `abort_upload` and `delete` are idempotent. `read` returns exactly the requested half-open range and `AppError::not_found` for a missing object. Wrap provider errors with `backend_error(…)`: the message is shown to admins in connection tests and logged, while clients get a generic 500. `local_path` is only for backends with a real file path (enables positional reads during verification).
+
+   `size` in `begin_upload` is a hint: ShareX uploads do not know their final size up front and pass the bytes read so far plus one (a lower bound) unless the whole file fit into the first chunk.
+
+   Optional: a backend that can hand out short-lived URLs from which clients download an object themselves implements `direct_url` (with `DirectOpts { filename, mime, inline }` describing the content type and disposition the response must carry; it should be pure computation without a request to the backend) and `direct_origin` (`scheme://host[:port]` of those URLs, added to the app's CSP). The default implementations keep downloads streamed through the server.
+
+2. **Describe the kind** with a `Kind` (`src/storage/kind.rs`):
+
+   ```rust
+   pub static KIND: Kind = Kind {
+       id: "webdav",                       // stored in storage_backends.kind; never change it
+       label: "WebDAV",
+       description: "…",
+       fields: &[
+           Field { key: "url", label: "Server URL", kind: FieldKind::Text, required: true,
+                   default: None, placeholder: "https://…", help: "…" },
+           Field { key: "password", label: "Password", kind: FieldKind::Secret, required: true,
+                   default: None, placeholder: "", help: "" },
+       ],
+       build,                              // fn(&Map<String, Value>, &BuildCtx) -> anyhow::Result<Arc<dyn Backend>>
+   };
+   ```
+
+   `FieldKind` is `Text`, `Secret`, `Number`, `Bool` or `Select(&[(value, label)])`. `build` receives a validated config (every field present or defaulted; read it with the helpers `kind::text`, `kind::required_text`, `kind::flag`) and a `BuildCtx`. It runs on a blocking thread; when `BuildCtx::probe` is true the instance only serves a connection test and should use short timeouts instead of long retries. `Secret` fields are encrypted in the database and decrypted only for `build`.
+
+3. **Register it**: declare the module in `src/storage/mod.rs` (`mod webdav;`) and add it to the registry in `src/storage/kind.rs`:
+
+   ```rust
+   pub static KINDS: &[&Kind] = &[&local::KIND, &s3::R2, &s3::S3, &webdav::KIND];
+   ```
+
+   The order of `KINDS` is the order of the cards in **Add storage**.
+
+## HTTP API
+
+JSON in and out; errors are `{"error":{"code":"snake_case","message":"…"}}`. Authentication is the `kioku_session` cookie, except for `POST /api/sharex/upload`, which accepts only an upload token (`Authorization: Bearer kioku_…`). "user" means any active signed-in account; for "owner/admin" endpoints other users' objects answer 404.
+
+<details>
+<summary><strong>Endpoint reference</strong></summary>
+
+**Health, config, authentication**
+
+| Method | Path | Access | Purpose |
+|---|---|---|---|
+| `GET` | `/api/health` | public | Database liveness (`200` / `503`). |
+| `GET` | `/manifest.webmanifest` | public | Web app manifest generated from the site name. |
+| `GET` | `/sw.js` | public | Service worker (`Service-Worker-Allowed: /`). |
+| `POST` | `/share-target` | public | Share-target fallback when no service worker handles it: `303 See Other` to `/files`. |
+| `GET` | `/api/config` | public | `site_name`, `registration_enabled`, `public_shares_enabled`. |
+| `POST` | `/api/auth/register` | public | Create an account (`pending` or `active`); no session. |
+| `POST` | `/api/auth/login` | public | Sign in; sets `kioku_session`. |
+| `POST` | `/api/auth/logout` | user | Sign out. |
+| `GET` | `/api/auth/me` | user | Current user and usage (`used_bytes`, effective `quota_bytes`). |
+| `POST` | `/api/auth/password` | user | Change password; revokes other sessions. |
+| `GET`, `POST` | `/api/auth/tokens` | user | List own upload tokens; create one `{name, folder_id?, link_kind?, share_expiry_days?}` → `{token, secret}` (the only time the secret is returned). |
+| `DELETE` | `/api/auth/tokens/{id}` | user | Revoke an own upload token. |
+
+**Files and folders**
+
+| Method | Path | Access | Purpose |
+|---|---|---|---|
+| `GET` | `/api/fs?folder_id=` | user | Listing of an own folder (root when omitted), with breadcrumbs. |
+| `GET` | `/api/fs/search?q=` | user | Name search in own files and folders (max 200 each). |
+| `POST` | `/api/fs/delete` | user | Bulk delete `{file_ids, folder_ids}` (folders recursively). |
+| `POST` | `/api/folders` | user | Create folder. |
+| `PATCH`, `DELETE` | `/api/folders/{id}` | user | Rename/move, delete recursively. |
+| `GET` | `/api/folders/{id}/zip` | owner/admin | Streamed ZIP of the subtree (corrupt files skipped). |
+| `GET`, `PATCH`, `DELETE` | `/api/files/{id}` | owner/admin (`PATCH`: owner) | Metadata, rename/move, delete. |
+| `POST` | `/api/files/{id}/verify` | owner/admin | Re-run the at-rest verification. |
+| `GET` | `/api/files/{id}/download[?inline=1]` | owner/admin | Download with `Range`, `ETag` (the root hash). |
+| `GET` | `/api/files/{id}/preview` | owner/admin | Highlighted text preview (`415 no_preview` otherwise). |
+| `GET` | `/api/preview/theme.css` | public | Syntax highlighting theme for both color schemes. |
+
+**Uploads**
+
+| Method | Path | Access | Purpose |
+|---|---|---|---|
+| `POST` | `/api/uploads` | user | Start an upload `{folder_id, path, size}`; intermediate folders of `path` are created. |
+| `GET` | `/api/uploads` | user | Own uploads in progress. |
+| `GET`, `DELETE` | `/api/uploads/{id}` | user | Upload state including `received` chunk indices; abort. |
+| `PUT` | `/api/uploads/{id}/chunks/{index}` | user | Raw chunk body with `X-Chunk-Hash`. |
+| `POST` | `/api/uploads/{id}/complete` | user | Finish with `{root_hash}`. |
+| `POST` | `/api/sharex/upload` | upload token | Multipart upload of one file; returns `url`, `raw_url`, `page_url`, `deletion_url`, `file`. See [Upload endpoint](#upload-endpoint). |
+
+**Shares**
+
+| Method | Path | Access | Purpose |
+|---|---|---|---|
+| `POST`, `GET` | `/api/shares` | user | Create a share; list own shares. Share objects carry `raw_url` (`/r/<token>/<file name>`) for file shares without a password, otherwise `null`. |
+| `DELETE` | `/api/shares/{id}` | owner/admin | Revoke. |
+| `GET` | `/api/public/shares/{token}` | public | Share metadata (file details once unlocked). |
+| `POST` | `/api/public/shares/{token}/unlock` | public | Submit the share password; sets the unlock cookie. |
+| `GET` | `/api/public/shares/{token}/fs?folder_id=` | public | Listing inside a shared folder. |
+| `GET` | `/api/public/shares/{token}/files/{file_id}/download[?inline=1]` | public | Download a shared file. |
+| `GET` | `/api/public/shares/{token}/files/{file_id}/preview` | public | Text preview of a shared file. |
+| `GET` | `/api/public/shares/{token}/zip[?folder_id=]` | public | ZIP of a shared folder (verified files only). |
+| `GET` | `/r/{token}`, `/r/{token}/{filename}` | public | Raw link of a file share (redirects to `/s/<token>` when password-protected). |
+| `GET`, `POST` | `/api/sharex/delete/{delete_token}` | public (deletion token) | HTML confirmation page; the form post deletes the file and its share. |
+
+**Administration** (admin only)
+
+| Method | Path | Purpose |
+|---|---|---|
+| `GET` | `/api/admin/stats` | Counts of users, files, shares, uploads; default backend; free/total space of the data directory's volume. |
+| `GET` | `/api/admin/users?q=&status=` | Users with `used_bytes` and `file_count`. |
+| `PATCH`, `DELETE` | `/api/admin/users/{id}` | Change `status`, `role`, `quota_bytes`, `password`; delete with all data. |
+| `GET`, `PUT` | `/api/admin/settings` | Read / partially update the admin settings. |
+| `GET` | `/api/admin/files?q=&owner_id=&status=&limit=&offset=` | All files, newest first (limit default 100, max 500). |
+| `GET` | `/api/admin/shares` | All shares. |
+| `GET` | `/api/admin/storage/kinds` | Backend types with their form fields. |
+| `GET`, `POST` | `/api/admin/storage/backends` | List backends (status, usage, masked config); create one. |
+| `PATCH`, `DELETE` | `/api/admin/storage/backends/{id}` | Update name/config/enabled; delete an unused backend. |
+| `POST` | `/api/admin/storage/backends/{id}/default` | Make it the default for new uploads. |
+| `POST` | `/api/admin/storage/backends/{id}/test` | Connection test with the saved config. |
+| `POST` | `/api/admin/storage/test` | Connection test with an unsaved `{kind, config, id?}`. |
+
+</details>
+
+## Development
+
+```bash
+cargo build            # debug build
+cargo run              # serve on 0.0.0.0:8080 with ./data
+RUST_LOG=kioku=debug,tower_http=debug cargo run
+```
+
+The workspace sets `opt-level = 2` for all dependencies even in debug builds, because hashing, Argon2 and syntax highlighting are unusably slow unoptimized. Release builds use `opt-level = 3`, thin LTO, one codegen unit and stripped symbols.
+
+**Web assets.** `web/` is embedded with rust-embed. Debug builds read the files from `web/` on disk on every request, so frontend changes need only a browser reload. Release builds embed `web/` at compile time; rust-embed does not notice added or removed files, so force a rebuild of the embedding module after doing that:
+
+```bash
+touch src/web.rs
+cargo build --release
+```
+
+There is no frontend build step: the browser loads the ES modules in `web/assets/js/` as they are.
+
+**WASM hasher.** `crates/hasher` (package `kioku-hasher`) compiles to `web/assets/wasm/hasher.wasm`. `.cargo/config.toml` enables `+simd128` for the `wasm32-unknown-unknown` target. The built file is checked in; after changing the crate, rebuild and copy it:
+
+```bash
+rustup target add wasm32-unknown-unknown
+cargo build -p kioku-hasher --target wasm32-unknown-unknown --release
+cp target/wasm32-unknown-unknown/release/kioku_hasher.wasm web/assets/wasm/hasher.wasm
+```
+
+The Docker build always runs these steps, so the image's hasher is built from source.
+
+**Database.** sqlx is used with runtime queries only (no compile-time checked macros, no `DATABASE_URL` needed). The schema lives in `migrations/` (`0001_init.sql`, `0002_api_tokens.sql`) and is applied by `sqlx::migrate!` at startup; schema changes go into a new numbered file, since applied migrations must not change.
+
+**Project layout**
+
+```text
+.
+├── Cargo.toml / Cargo.lock      server crate `kioku` + workspace
+├── .cargo/config.toml           WASM target flags
+├── crates/hasher/               BLAKE3 hasher for the browser (wasm32-unknown-unknown)
+├── migrations/                  database schema (0001_init.sql, 0002_api_tokens.sql)
+├── src/                         server (see Architecture)
+├── web/                         embedded single-page app
+├── docs/banner.svg              README banner
+├── Dockerfile / compose.yaml    container build and deployment
+└── .env.example                 configuration template
+```
+
+There is no automated test suite in the repository yet.
+
+## Limitations
+
+- **No built-in TLS.** Run it behind a reverse proxy or CDN for HTTPS.
+- **No moving files between storage backends.** Files stay on the backend they were uploaded to; a backend that still holds files or uploads cannot be deleted. Changing a backend's connection settings does not copy data.
+- **ZIP downloads are uncompressed** (stored entries), streamed without buffering the archive.
+- **Single instance.** State such as upload locks, the chunk memory budget, the verification queue and rate limits lives in process memory next to a local SQLite file; running several instances against the same data directory is not supported. Rate limits reset on restart.
+- **File size** is limited to 625 GiB per file by the 10,000-chunk × 64 MiB scheme, in addition to the *Maximum file size* setting.
+- **At-rest verification runs after each upload**, at startup for files still pending, and on demand (**Verify again**); there is no scheduled re-scan of stored files.
+- **Resume needs the file again.** Browsers cannot reopen a file after a reload, so an interrupted upload continues once the same file (same name, size and modification time, same target folder) is added again within 7 days and before the server purges the upload.
+- **Shares with a download limit** serve whole files only (no resumable or ranged downloads, no in-browser media seeking) and have no previews. Download limits apply to file shares only.
+- **ShareX uploads are single requests**: no resume, and the whole file must fit through any request body limit in front of Kioku (Cloudflare: 100 MB). Without a `Content-Length` header, the configured chunk size is used as is, so such a file can have at most 10,000 × *Upload chunk size* bytes.
+- **Direct download links cannot be recalled**: a signed bucket URL stays valid until its lifetime ends (default 5 minutes, at most 24 hours), even after the share is revoked or the account disabled.
+- **Upload tokens are only visible to their owner**; admins cannot list or revoke them (disabling the account stops them).
+- **Previews** cover images, video and audio (as far as the browser can play them) and text/code. Text previews show the first 512 KiB; lines longer than 5,000 characters disable highlighting. Other formats (PDF, office documents, archives, …) are download-only.
+- **Account recovery** works only through an admin password reset; there is no e-mail or self-service reset.
+- **No trash, versioning or deduplication**: deleting a file or folder removes the stored data immediately.
+- **Sessions** have a fixed lifetime from sign-in and are not extended by activity.
+- **PWA features depend on the browser**: installation and offline start need a secure context and service-worker support; the share target needs an installed app in a Chromium-based browser on Android or desktop (not iOS); app badges and the native share sheet only appear where the platform provides them. Offline, only the app shell opens; files and listings need the server.
+- **The browser needs** ES modules, module Web Workers and WebAssembly; the interface uses native `<dialog>` and the Popover API, so it targets current browsers.
