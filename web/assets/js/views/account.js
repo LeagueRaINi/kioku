@@ -7,6 +7,7 @@ import { icon } from '../icons.js';
 import { badge, button, detailList, field, formError, input, pageHeader, setTitle, showError, usageMeter, withBusy } from '../components/ui.js';
 import { toast } from '../components/toast.js';
 import { apiTokensPanel } from '../components/api-tokens.js';
+import { embedSettingsPanel } from '../components/embed-settings.js';
 
 function card(title, iconName, ...body) {
   return h(
@@ -108,6 +109,7 @@ export function mount(root, ctx) {
   });
 
   const tokens = apiTokensPanel();
+  const embeds = embedSettingsPanel();
   setChildren(
     root,
     h(
@@ -125,6 +127,7 @@ export function mount(root, ctx) {
         ),
         card('Change password', 'lock', form),
         card('ShareX & upload tokens', 'key', tokens.el),
+        card('Link embeds', 'link', embeds.el),
       ),
     ),
   );
@@ -135,5 +138,6 @@ export function mount(root, ctx) {
   return () => {
     offStore();
     tokens.dispose();
+    embeds.dispose();
   };
 }

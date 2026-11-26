@@ -35,17 +35,16 @@ enum Requested {
     Unsatisfiable,
 }
 
-/// Streams a file with single-range support. Does NOT check authorization or `status`; callers do.
-/// Increments files.download_count when the request has no Range or the range starts at 0.
-/// `allow_direct`: when true and `state.storage.direct_url` yields a URL, answer `302 Found`
-/// (`Location`, `Cache-Control: no-store`) instead of streaming.
-pub async fn serve_file(
-    state: &AppState,
-    file: &FileRow,
-    headers: &HeaderMap,
-    inline: bool,
-    allow_direct: bool,
-) -> AppResult<Response> {
+/// The proxied answer to a download request, decided from conditional and range headers alone.
+enum Plan {
+    /// 304 or 416: complete as is (empty body).
+    Final(Response),
+    /// 200 or 206 for `start..start + len`; `head` carries every header, its body is empty.
+    Content { head: Response, start: u64, len: u64, inline: bool },
+}
+
+/// Status and headers of a proxied download. Shared by `serve_file` and `head_file` so they cannot drift.
+fn plan(file: &FileRow, headers: &HeaderMap, inline: bool) -> AppResult<Plan> {
     let size = file.size.unsigned_abs();
     let inline = inline && ["image/", "video/", "audio/"].iter().any(|p| file.mime.starts_with(p));
     let etag = format!("\"{}\"", file.root_hash);
@@ -58,7 +57,7 @@ pub async fn serve_file(
             let h = response.headers_mut();
             h.insert(header::ETAG, etag_value);
             insert_common(h);
-            return Ok(response);
+            return Ok(Plan::Final(response));
         }
     }
 
@@ -70,12 +69,44 @@ pub async fn serve_file(
         h.insert(header::CONTENT_RANGE, header_value(format!("bytes */{size}"))?);
         h.insert(header::ETAG, etag_value);
         insert_common(h);
-        return Ok(response);
+        return Ok(Plan::Final(response));
     }
 
     let (status, start, len) = match requested {
         Requested::Partial(start, end) => (StatusCode::PARTIAL_CONTENT, start, end - start + 1),
         _ => (StatusCode::OK, 0, size),
+    };
+    let mut head = Response::new(Body::empty());
+    *head.status_mut() = status;
+    let h = head.headers_mut();
+    if status == StatusCode::PARTIAL_CONTENT {
+        h.insert(header::CONTENT_RANGE, header_value(format!("bytes {start}-{}/{size}", start + len - 1))?);
+    }
+    h.insert(header::CONTENT_LENGTH, HeaderValue::from(len));
+    h.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_str(&file.mime).unwrap_or_else(|_| HeaderValue::from_static("application/octet-stream")),
+    );
+    h.insert(header::ETAG, etag_value);
+    h.insert(header::CONTENT_DISPOSITION, content_disposition(&file.name, inline)?);
+    insert_common(h);
+    Ok(Plan::Content { head, start, len, inline })
+}
+
+/// Streams a file with single-range support. Does NOT check authorization or `status`; callers do.
+/// Increments files.download_count when the request has no Range or the range starts at 0.
+/// `allow_direct`: when true and `state.storage.direct_url` yields a URL, answer `302 Found`
+/// (`Location`, `Cache-Control: no-store`) instead of streaming.
+pub async fn serve_file(
+    state: &AppState,
+    file: &FileRow,
+    headers: &HeaderMap,
+    inline: bool,
+    allow_direct: bool,
+) -> AppResult<Response> {
+    let (head, start, len, inline) = match plan(file, headers, inline)? {
+        Plan::Final(response) => return Ok(response),
+        Plan::Content { head, start, len, inline } => (head, start, len, inline),
     };
 
     if allow_direct {
@@ -98,7 +129,7 @@ pub async fn serve_file(
     let body = if len == 0 {
         Body::empty()
     } else {
-        let range = (status == StatusCode::PARTIAL_CONTENT).then_some(start..start + len);
+        let range = (head.status() == StatusCode::PARTIAL_CONTENT).then_some(start..start + len);
         Body::from_stream(state.storage.read(&file.backend, &file.id, range).await?)
     };
 
@@ -106,21 +137,17 @@ pub async fn serve_file(
         count_download(state, &file.id).await?;
     }
 
-    let mut response = Response::new(body);
-    *response.status_mut() = status;
-    let h = response.headers_mut();
-    if status == StatusCode::PARTIAL_CONTENT {
-        h.insert(header::CONTENT_RANGE, header_value(format!("bytes {start}-{}/{size}", start + len - 1))?);
-    }
-    h.insert(header::CONTENT_LENGTH, HeaderValue::from(len));
-    h.insert(
-        header::CONTENT_TYPE,
-        HeaderValue::from_str(&file.mime).unwrap_or_else(|_| HeaderValue::from_static("application/octet-stream")),
-    );
-    h.insert(header::ETAG, etag_value);
-    h.insert(header::CONTENT_DISPOSITION, content_disposition(&file.name, inline)?);
-    insert_common(h);
-    Ok(response)
+    let (parts, _) = head.into_parts();
+    Ok(Response::from_parts(parts, body))
+}
+
+/// The response `serve_file` would send when proxying, with an empty body: never counts a
+/// download, never touches storage, never redirects. Does NOT check authorization or `status`.
+pub async fn head_file(_state: &AppState, file: &FileRow, headers: &HeaderMap, inline: bool) -> AppResult<Response> {
+    Ok(match plan(file, headers, inline)? {
+        Plan::Final(response) => response,
+        Plan::Content { head, .. } => head,
+    })
 }
 
 async fn count_download(state: &AppState, id: &str) -> AppResult<()> {

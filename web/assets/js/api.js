@@ -130,7 +130,7 @@ export function errorMessage(err, fallback = 'Something went wrong.') {
   if (!err) return fallback;
   if (err.name === 'AbortError') return 'Canceled.';
   if (err instanceof ApiError) {
-    const preferServer = ['invalid_setting', 'invalid_expiry', 'invalid_target', 'invalid_max_downloads', 'invalid_password', 'quota_exceeded', 'file_too_large', 'invalid_path', 'invalid_move', 'incomplete_upload', 'invalid_chunk', 'name_conflict', 'invalid_name', 'bad_request', 'invalid_config', 'unknown_kind', 'name_taken', 'backend_is_default', 'backend_builtin', 'backend_unavailable', 'backend_in_use', 'storage_unavailable', 'too_many_tokens'];
+    const preferServer = ['invalid_setting', 'invalid_expiry', 'invalid_target', 'invalid_max_downloads', 'invalid_password', 'quota_exceeded', 'file_too_large', 'invalid_path', 'invalid_move', 'incomplete_upload', 'invalid_chunk', 'name_conflict', 'invalid_name', 'bad_request', 'invalid_config', 'unknown_kind', 'name_taken', 'backend_is_default', 'backend_builtin', 'backend_unavailable', 'backend_in_use', 'storage_unavailable', 'too_many_tokens', 'invalid_embed'];
     if (preferServer.includes(err.code) && err.message) return err.message;
     if (MESSAGES[err.code]) return MESSAGES[err.code];
     if (err.status === 500) return 'The server hit an internal error.';

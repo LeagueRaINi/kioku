@@ -15,6 +15,7 @@ The name is Japanese: 記憶 (*kioku*) means "memory". In the upload view, uploa
 - **Accounts with admin approval**, roles (admin / user), per-user quotas, account disabling, password resets.
 - **Share links** for files and folders: optional password, expiry, download limit (file shares), folder browsing and ZIP download for recipients, no account needed.
 - **ShareX and upload tokens**: personal tokens for ShareX, `curl` and scripts, a downloadable `.sxcu` config, one-request uploads that return a direct file link (`/r/<token>/<name>`) or a share page link plus a deletion link.
+- **Link previews and Discord embeds**: share pages carry Open Graph tags rendered on the server, so Discord and other apps show a card with name, size and owner, the image or a video player; every user can customize their cards with templates, color and author.
 - **Previews**: images, video and audio in the browser (with Range support); text and source code with server-side syntax highlighting.
 - **Installable web app (PWA)**: install it on desktop or mobile, open the app shell offline, and send files from other apps with "Share → Kioku" (Chromium on Android and desktop).
 - **Docker / Podman ready**: distroless image running as non-root, read-only root filesystem, built-in health check command.
@@ -39,6 +40,7 @@ The name is Japanese: 記憶 (*kioku*) means "memory". In the upload view, uploa
 - [Uploads and integrity](#uploads-and-integrity)
 - [Share links](#share-links)
 - [ShareX and upload tokens](#sharex-and-upload-tokens)
+- [Link previews and Discord embeds](#link-previews-and-discord-embeds)
 - [Install as an app (PWA)](#install-as-an-app-pwa)
 - [Security model](#security-model)
 - [Deployment](#deployment)
@@ -361,7 +363,8 @@ sequenceDiagram
 ## Share links
 
 - A share points to exactly one file or one folder of the owner. The link is `/s/<token>` with a random 128-bit token (32 hex characters). It works without an account.
-- **Raw links** `/r/<token>` and `/r/<token>/<file name>` (the name part is cosmetic) serve the file of a **file** share directly, e.g. for embedding or for ShareX. The share dialog and the share list offer them as **Copy direct link** for file shares without a password. They follow the same validity and counting rules as share downloads; a password-protected share redirects to its page `/s/<token>`, a folder share answers 404, and a file that is not verified yet answers `409 file_not_verified`. Images, video and audio are sent inline, everything else as a download.
+- **Raw links** `/r/<token>` and `/r/<token>/<file name>` (the name part is cosmetic) serve the file of a **file** share directly, e.g. for embedding or for ShareX. The share dialog and the share list offer them as **Copy direct link** for file shares without a password. They follow the same validity and counting rules as share downloads; a password-protected share redirects to its page `/s/<token>`, a folder share answers 404, and a file that is not verified yet answers `409 file_not_verified`. Images, video and audio are sent inline, everything else as a download. Crawlers get exactly the same answers as browsers.
+- **`HEAD` requests** to raw links and share downloads return the headers of the proxied response (content type, length, disposition, `Accept-Ranges`) without a body. They never count as a download and are never redirected to a bucket.
 - **Password** (optional, up to 256 characters): stored as an Argon2id hash. A correct password sets an `HttpOnly` unlock cookie `kioku_share_<share id>` for 24 hours, a BLAKE3 keyed MAC over the share id and its password hash. Unlock attempts are rate-limited per share and client IP.
 - **Expiry** (optional): bounded by *Maximum share lifetime* when that setting is non-zero.
 - **Download limit** (optional, file shares only): every request to a limited share counts and is served as a whole file (no byte ranges), and previews are disabled, so the limit cannot be bypassed with partial requests. The count is incremented atomically and given back if the response cannot be produced.
@@ -381,7 +384,7 @@ Tokens are managed by each user under **Account → ShareX & upload tokens** (`/
 |---|---|---|
 | Name | 1–64 characters | Label in the token list. |
 | Target folder | one of your folders, or the default | Where uploads land. Default: the folder `ShareX` in your root, created on first use. If the chosen folder is deleted later, uploads go to the default again. |
-| Link type | Direct file link (`raw`) or Share page (`page`) | Which link the response returns as `url`, i.e. what ShareX copies after an upload. Both are always returned as `raw_url` and `page_url`. |
+| Link type | Direct file link (media only) (`raw`) or Share page (custom embed) (`page`) | Which link the response returns as `url`, i.e. what ShareX copies after an upload. Both are always returned as `raw_url` and `page_url`. See [Direct links and share pages](#direct-links-and-share-pages) for how they unfurl. |
 | Link expiry | Never, or after N days (1–36500) | Expiry of the share link created for each upload. When *Maximum share lifetime* is set, it caps this value and also applies when the token says never. |
 
 - The secret has the form `kioku_` followed by 40 hex characters. It is shown **once**, right after creation; the database stores only its BLAKE3 hash.
@@ -467,6 +470,82 @@ All links in the response start with the **Public URL** setting (`public_base_ur
 - `page_url`: the share page `/s/<share token>`.
 - `deletion_url`: `/api/sharex/delete/<deletion token>`. Opening it shows a confirmation page with the file name, its size and a **Delete** button; confirming deletes the file (stored data included) together with its share. It works without signing in, so anyone holding the URL can delete the file. The deletion token is 48 hex characters and stored only as a BLAKE3 hash; the link stops working once the share is revoked or the file is deleted. The pages are self-contained HTML with `Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; form-action 'self'`, `Cache-Control: no-store` and `noindex`.
 
+## Link previews and Discord embeds
+
+When a Kioku link is pasted into Discord, or any other app that unfurls links, that app fetches the URL once and builds a card from what the server returns. Kioku writes Open Graph and Twitter `<meta>` tags into the HTML of its pages on the server, so nothing depends on scripts. The Discord side is described in Discord's [link preview documentation](https://docs.discord.com/developers/link-previews/overview): one `GET` per link, no scripts run, at most 5 redirects, at most 50 MB within 10 s for the whole fetch including images and video, video only over HTTPS and only together with a preview image, and previews cached for about 30 minutes. Discord's [Embed Debugger](https://discord.com/developers/embeds) shows how it reads a given URL.
+
+### What each link shows
+
+| Link | Preview |
+|---|---|
+| Direct link `/r/<token>/<name>` to an image | The image itself (the file is sent inline with its own content type); no text. |
+| Direct link to a video or audio file | The app's inline player for the file (Discord: video needs HTTPS). |
+| Direct link to any other file | No card: the file is sent as a download (`Content-Disposition: attachment`). |
+| Share page `/s/<token>` of a PNG, GIF, JPEG, WebP or AVIF image | Card with the owner's [custom embed](#custom-embeds) text and the image large below it, or the image alone when *Show images without the text card* is on. |
+| Share page of an MP4, WebM or QuickTime video | Inline video player for the raw link with a static poster as preview frame (see [Videos](#videos)). Discord shows no description in this layout. |
+| Share page of any other file (audio, other formats, files not verified yet) | Text card with the custom embed text and the Kioku icon as a small thumbnail. |
+| Share page of a folder | Text card, by default `Folder · <n> files · <size> · shared by <owner>` (verified files in the subtree), with the icon. |
+| Password-protected share | `/s/…`: "Protected share" and "Enter the password to open this share.", default color, no file or owner name, no media. `/r/…` redirects to that page. |
+| Share with a download limit | `/s/…`: text card only, never media, so crawlers do not use up downloads. A direct link `/r/…` to such a share still serves the file, and every crawler `GET` of it counts as one download. |
+| Expired, used-up, revoked or unknown share, disabled owner, or public shares switched off | `/s/…`: the site name and "This link is no longer available.", no image. `/r/…`: 404, no preview. |
+| Any other page (`/`, `/files`, `/login`, …) | Site name, "Self-hosted file sharing with verified, resumable uploads." and the Kioku icon. |
+
+Every page also gets `og:site_name`, `og:url` and a final `theme-color` tag, which Discord uses as the accent color of the card (browsers keep using the theme colors for light and dark mode that come before it). Titles are cut to 70 bytes, descriptions to 350 bytes and the provider name to 256 characters, Discord's limits. The tags never depend on cookies, so a crawler sees the same card as anyone else; only `/s/<token>` costs one database lookup, and building the card never counts as a download. When the crawler then fetches the image or video (a raw link, whether pasted directly or referenced by a share page), that `GET` counts as a download like any other; `HEAD` requests do not. Because the HTML now differs by page and settings, its `ETag` is computed from the final HTML.
+
+### Custom embeds
+
+Each user sets up their cards under **Account → Link embeds**. The settings apply to all of that user's share page links (`/s/…`); a user without saved settings gets the defaults.
+
+| Field | Default | Notes |
+|---|---|---|
+| Site name | `{site}` | Provider line above the title. If it renders empty, the *Site name* setting is used. |
+| Author | empty | Author line above the title; empty means none. Discord shows authors only through oEmbed, so when the author renders non-empty the page links `/api/oembed?token=<token>`, which returns it. |
+| Title | `{name}` | Linked title; left out when it renders empty. |
+| Description | `{size} · {type} · shared by {owner}` | May contain line breaks; left out when it renders empty. For folder shares the unchanged default renders as `Folder · {files} files · {size} · shared by {owner}`. |
+| Color | `#889ef6` | Accent bar of the card, `#RRGGBB`. Native color picker plus a hex field. |
+| Show images without the text card | off | Image shares only: the card is the picture alone (`twitter:card` `photo`). |
+
+Site name, author and title are single lines of up to 256 characters, the description up to 1024 characters; otherwise saving fails with `400 invalid_embed`. Discord still shows at most the first 70 bytes of the title and 350 bytes of the description.
+
+Placeholders are replaced literally. Unknown `{…}` stay as typed, and inserted values are not scanned again.
+
+| Placeholder | File share | Folder share |
+|---|---|---|
+| `{name}` | File name | Folder name |
+| `{size}` | Size in binary units, e.g. `1.4 MiB` | Total size of the verified files in the subtree |
+| `{bytes}` | Exact size in bytes | Total bytes |
+| `{type}` | Kind, e.g. `PNG image`, `MP4 video`, `Text file`, `File` | `Folder` |
+| `{mime}` | MIME type | `inode/directory` |
+| `{ext}` | Extension without the dot, lowercase | empty |
+| `{files}` | `1` | Number of verified files in the subtree |
+| `{owner}` | Username of the share owner | same |
+| `{date}` / `{time}` | Upload date `YYYY-MM-DD` / time `HH:MM` (UTC) | Folder creation date / time |
+| `{expires}` | Link expiry date `YYYY-MM-DD`, or `never` | same |
+| `{sha256}` | SHA-256 checksum, empty until the file is verified | empty |
+| `{site}` | The *Site name* setting | same |
+
+The card shows the placeholders as chips; clicking one inserts it at the cursor of the focused field. A **live preview** styled like a Discord embed updates as you type: the server renders the unsaved values against a built-in sample (`screenshot.png`, 1.4 MiB PNG image). **Save embed** stores the settings, and **Reset to defaults** deletes them after a confirmation.
+
+### Direct links and share pages
+
+A direct link `/r/…` returns the file itself, not an HTML page, so it cannot carry a title, description, color or author: the app shows the media alone, or nothing for other file types. To get a card with text, link to the share page `/s/…`. Its card embeds the image or video through the raw link, so image and video previews still work. For ShareX, create the upload token with the link type **Share page (custom embed)**: ShareX then copies the share page link for every upload. **Direct file link (media only)** copies the raw link.
+
+### Videos
+
+Kioku does not generate thumbnails or video frames. Discord only renders a video together with a preview image, so share pages of videos use a static 1280×720 poster (`/assets/img/og/video-poster.png`) as `og:image`, and Discord measures the video file itself.
+
+### Requirements
+
+- **Publicly reachable.** The unfurler fetches the link from its own servers; instances that are only reachable on a LAN or through `localhost` get no previews.
+- **HTTPS for video.** Discord plays embedded video only over HTTPS. With direct downloads on, the video is fetched from the bucket URL, which must use HTTPS too: R2 always does, an `http://` S3 endpoint does not.
+- **Correct absolute URLs.** `og:url`, `og:image`, `og:video` and the oEmbed link are absolute URLs built like the links returned to ShareX: from the **Public URL** setting, otherwise from the request (`X-Forwarded-Proto` / `X-Forwarded-Host` with trusted proxy hops, see [Links in the response](#links-in-the-response)). Behind a reverse proxy, set one of them, or the card points crawlers at an internal or plain-HTTP address.
+- **Within Discord's limits.** Media that is too large or too slow to fetch within 50 MB and 10 s may not embed.
+- **Caching.** Discord caches a card for about 30 minutes, so changed embed settings show up after that. To check a change right away, share the link with a query string such as `?v=2`, which Kioku ignores.
+
+### With R2/S3 direct downloads
+
+The `og:image` and `og:video` URLs are raw links. On backends with [direct downloads](#direct-downloads) on, Discord's `GET` of a raw link gets one `302` redirect to a presigned bucket URL, well within its limit of 5 redirects, and then fetches the media from the bucket. `HEAD` requests are answered by Kioku itself and are never redirected.
+
 ## Install as an app (PWA)
 
 Kioku is a Progressive Web App: browsers that support it can install it like a native app with its own window and icon. Everything here is feature-detected; where a feature is missing (no service worker, no install support, private mode), the web interface works as usual.
@@ -501,6 +580,7 @@ Behind a reverse proxy, `/manifest.webmanifest`, `/sw.js` and `/share-target` mu
   | Chunk uploads and ShareX uploads | user | 8 concurrent requests | – |
 
 - **Secrets at rest.** Storage credentials are encrypted with the master key (see [Master key](#master-key)) and are never returned by the API: the admin API reports only which secret fields are set. Back up and protect the master key separately from the database.
+- **Link previews.** The card of a share page shows anyone who has the link (people and crawlers) the rendered embed text, by default the file or folder name, size and owner's username; the share page itself shows that to visitors anyway. Password-protected shares expose no file names, owner names or media in their previews, and download-limited shares expose no media. The tags never depend on cookies, and all values are HTML-escaped. `GET /api/oembed` is public and answers only for valid shares without a password whose author line is non-empty.
 - **User content isolation.** Downloads served by Kioku carry `Content-Security-Policy: sandbox; default-src 'none'; style-src 'unsafe-inline'` and `X-Content-Type-Options: nosniff`, and are sent as `Content-Disposition: attachment` unless an inline view of an image, video or audio file was requested. An uploaded HTML or SVG file therefore cannot run script in the application's origin. Downloads redirected to a bucket ([Direct downloads](#direct-downloads)) are served from the bucket's own origin, with the content type and disposition fixed by the signed URL (inline only for image, video and audio). MIME types are derived from the file name on the server, never taken from the client. Text previews are HTML-escaped and syntax-highlighted on the server.
 - **Application headers.** The app, its assets and the service worker are served with `Content-Security-Policy: default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'; img-src 'self' data: blob:; media-src 'self' blob:; style-src 'self' 'unsafe-inline'; manifest-src 'self'; frame-ancestors 'none'`, where `img-src` and `media-src` additionally list the origins of R2/S3 backends with direct downloads on. Every response carries `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer` (the ShareX deletion confirmation page uses `same-origin`) and `X-Frame-Options: DENY`. The frontend builds the DOM through text nodes and loads scripts, styles and data only from its own origin; images and media may come from those buckets. `POST /share-target` lies outside `/api/`, needs no sign-in and ignores its body; only the service worker reads shared content, inside the browser.
 - **Storage object ids** are server-generated (UUID v7 as 32 hex characters); nothing client-supplied becomes a file path or object key.
@@ -553,7 +633,7 @@ with `KIOKU_TRUSTED_PROXY_HOPS=1` and `KIOKU_SECURE_COOKIES=true`.
 
 Extra local backends use the same `uploads/` and `blobs/` layout below their own path. R2/S3 backends store finished files as `<prefix><id>` in their bucket. File ids are 32-hex UUID v7 values; an upload's id becomes the file's id.
 
-The database holds users, sessions, upload token hashes, settings, folders, file metadata, shares and the storage backend configuration, so it and the stored files belong together. A consistent backup:
+The database holds users, sessions, upload token hashes, settings, embed settings, folders, file metadata, shares and the storage backend configuration, so it and the stored files belong together. A consistent backup:
 
 1. Stop the server (or copy the database with SQLite's online backup, e.g. the `sqlite3` CLI's `.backup` command, while it runs).
 2. Back up `kioku.db` together with the `-wal` file if present, and `blobs/` (and the directories of extra local backends). `uploads/` only holds unfinished uploads.
@@ -602,13 +682,13 @@ All `/api/*` routers, the raw links `/r/{token}` and `/r/{token}/{filename}`, an
 | `error.rs` | `AppError` / `AppResult`; JSON error body `{"error":{"code","message"}}`. |
 | `models.rs` | Row types for users, folders, files, shares, upload tokens (`ApiTokenRow`). |
 | `util.rs` | Time, UUID v7 ids, random tokens. |
-| `web.rs` | Embedded assets (rust-embed), SPA fallback, `/api/health`, CSP (with direct-download origins), security headers, `Origin` check. |
+| `web.rs` | Embedded assets (rust-embed), SPA fallback with injected link-preview tags (`og:*`, `twitter:card`, `theme-color`, oEmbed link; ETag from the final HTML), `/api/health`, CSP (with direct-download origins), security headers, `Origin` check. |
 | `zip.rs` | Streamed, uncompressed ZIP of a folder subtree; classic format when it fits, ZIP64 otherwise. |
 | `auth/` | `extract.rs` (`AuthUser`, `AdminUser`, `ClientIp`), `handlers.rs` (register, login, logout, me, password), `api_tokens.rs` (upload token management, `TokenUser` bearer extractor, `public_base_url`), `password.rs` (Argon2id), `session.rs` (cookies, session purge), `limiter.rs` (governor rate limits). |
 | `admin/` | Dashboard statistics, user management, settings endpoints. |
-| `files/` | `mod.rs` (listing, search, folders, file metadata, moves, deletes, admin file list), `serve.rs` (downloads with Range/ETag, or a redirect to a direct download URL), `preview.rs` (syntect highlighting, theme CSS). |
+| `files/` | `mod.rs` (listing, search, folders, file metadata, moves, deletes, admin file list), `serve.rs` (downloads with Range/ETag, or a redirect to a direct download URL; `head_file` for `HEAD` requests), `preview.rs` (syntect highlighting, theme CSS). |
 | `upload/` | `mod.rs` (upload sessions, chunk receipt and hashing, completion, quota, purge of abandoned uploads), `sharex.rs` (`POST /api/sharex/upload`: server-side chunking and hashing of multipart uploads), `verify.rs` (at-rest verification and SHA-256). |
-| `shares/` | `mod.rs` (share management, upload shares with deletion tokens, owner folder ZIP), `public.rs` (public share endpoints, raw links, unlock cookie, download counting), `sharex.rs` (deletion confirmation pages). |
+| `shares/` | `mod.rs` (share management, upload shares with deletion tokens, owner folder ZIP), `public.rs` (public share endpoints, raw links, unlock cookie, download counting), `sharex.rs` (deletion confirmation pages), `unfurl.rs` (link-preview data for `/s/<token>`: text, media, color), `embed.rs` (embed templates and placeholders, `/api/embed-settings`, live-preview rendering, `/api/oembed`). |
 | `storage/` | `mod.rs` (`Storage` registry, `Backend` trait, `BuildCtx`, `DirectOpts`), `kind.rs` (`Kind`, `Field`, `FieldKind`, `KINDS`, validation, secret masking and encryption), `api.rs` (admin API), `probe.rs` (connection test), `local.rs`, `s3.rs` (R2 + S3, presigned direct download URLs). |
 
 </details>
@@ -624,15 +704,16 @@ All `/api/*` routers, the raw links `/r/{token}` and `/r/{token}/{filename}`, an
 | `web/assets/js/app.js` | Entry point: theme, session bootstrap, routes, shell. |
 | `web/assets/js/router.js`, `api.js`, `session.js`, `state.js` | History router with lazily loaded views, JSON API client, sign-in/out transitions, global state and event bus. |
 | `web/assets/js/dom.js`, `format.js`, `icons.js`, `theme*.js`, `effects.js` | DOM builder (text nodes only), formatting, icons, light/dark theme, pointer effects. |
-| `web/assets/js/components/` | Dialogs, menus, toasts, windowed list, preview dialog, share dialog, folder picker, app shell, background, `api-tokens.js` (upload tokens, `.sxcu` and `curl` generation). |
+| `web/assets/js/components/` | Dialogs, menus, toasts, windowed list, preview dialog, share dialog, folder picker, app shell, background, `api-tokens.js` (upload tokens, `.sxcu` and `curl` generation), `embed-settings.js` (Link embeds card with live preview). |
 | `web/assets/js/views/` | One module per page: files, shares, account, login, register, public share, admin dashboard/users/files/shares/storage/settings. |
 | `web/assets/js/upload/` | `engine.js` (upload queue, retries, resume), `hash-pool.js` + `hash-worker.js` (WASM BLAKE3 workers), `sources.js` (file inputs, drag and drop), `panel.js` (upload panel), `network.js` (canvas view of uploads as a network of neurons that light up when verified). |
 | `web/assets/css/` | Stylesheets. |
-| `web/assets/img/` | `favicon.svg`; `icons/` with the PWA and Apple touch icons. |
+| `web/assets/img/` | `favicon.svg`; `icons/` with the PWA and Apple touch icons; `og/video-poster.png` (poster for video embeds). |
 | `web/assets/wasm/hasher.wasm` | Built from `crates/hasher` (checked in). |
 | `crates/hasher` | `kioku-hasher`: `cdylib` for `wasm32-unknown-unknown` exporting `memory`, `alloc`, `dealloc`, `hash`; depends only on `blake3`. |
 | `migrations/0001_init.sql` | Database schema. |
 | `migrations/0002_api_tokens.sql` | `api_tokens` table; `shares.delete_token_hash` for ShareX deletion links. |
+| `migrations/0003_embed_settings.sql` | `embed_settings` table: per-user embed templates, color and image-only flag. |
 
 </details>
 
@@ -713,6 +794,9 @@ JSON in and out; errors are `{"error":{"code":"snake_case","message":"…"}}`. A
 | `POST` | `/api/auth/password` | user | Change password; revokes other sessions. |
 | `GET`, `POST` | `/api/auth/tokens` | user | List own upload tokens; create one `{name, folder_id?, link_kind?, share_expiry_days?}` → `{token, secret}` (the only time the secret is returned). |
 | `DELETE` | `/api/auth/tokens/{id}` | user | Revoke an own upload token. |
+| `GET`, `PUT`, `DELETE` | `/api/embed-settings` | user | Own embed settings (`GET` also returns the defaults and the placeholder list); replace them as a whole (`400 invalid_embed`); reset to defaults. |
+| `POST` | `/api/embed-settings/render` | user | Render `{settings?, share_id?}` (unsaved or stored settings, against one of your shares or a built-in sample) for the live preview. |
+| `GET` | `/api/oembed?token=` | public | oEmbed JSON (`author_name`, `provider_name`, `provider_url`) for a valid share without password whose author line is non-empty; 404 otherwise. |
 
 **Files and folders**
 
@@ -726,7 +810,7 @@ JSON in and out; errors are `{"error":{"code":"snake_case","message":"…"}}`. A
 | `GET` | `/api/folders/{id}/zip` | owner/admin | Streamed ZIP of the subtree (corrupt files skipped). |
 | `GET`, `PATCH`, `DELETE` | `/api/files/{id}` | owner/admin (`PATCH`: owner) | Metadata, rename/move, delete. |
 | `POST` | `/api/files/{id}/verify` | owner/admin | Re-run the at-rest verification. |
-| `GET` | `/api/files/{id}/download[?inline=1]` | owner/admin | Download with `Range`, `ETag` (the root hash). |
+| `GET`, `HEAD` | `/api/files/{id}/download[?inline=1]` | owner/admin | Download with `Range`, `ETag` (the root hash). `HEAD`: headers only, not counted, never redirected. |
 | `GET` | `/api/files/{id}/preview` | owner/admin | Highlighted text preview (`415 no_preview` otherwise). |
 | `GET` | `/api/preview/theme.css` | public | Syntax highlighting theme for both color schemes. |
 
@@ -750,10 +834,10 @@ JSON in and out; errors are `{"error":{"code":"snake_case","message":"…"}}`. A
 | `GET` | `/api/public/shares/{token}` | public | Share metadata (file details once unlocked). |
 | `POST` | `/api/public/shares/{token}/unlock` | public | Submit the share password; sets the unlock cookie. |
 | `GET` | `/api/public/shares/{token}/fs?folder_id=` | public | Listing inside a shared folder. |
-| `GET` | `/api/public/shares/{token}/files/{file_id}/download[?inline=1]` | public | Download a shared file. |
+| `GET`, `HEAD` | `/api/public/shares/{token}/files/{file_id}/download[?inline=1]` | public | Download a shared file (`HEAD` not counted). |
 | `GET` | `/api/public/shares/{token}/files/{file_id}/preview` | public | Text preview of a shared file. |
 | `GET` | `/api/public/shares/{token}/zip[?folder_id=]` | public | ZIP of a shared folder (verified files only). |
-| `GET` | `/r/{token}`, `/r/{token}/{filename}` | public | Raw link of a file share (redirects to `/s/<token>` when password-protected). |
+| `GET`, `HEAD` | `/r/{token}`, `/r/{token}/{filename}` | public | Raw link of a file share (redirects to `/s/<token>` when password-protected; `HEAD` not counted). |
 | `GET`, `POST` | `/api/sharex/delete/{delete_token}` | public (deletion token) | HTML confirmation page; the form post deletes the file and its share. |
 
 **Administration** (admin only)
@@ -804,7 +888,7 @@ cp target/wasm32-unknown-unknown/release/kioku_hasher.wasm web/assets/wasm/hashe
 
 The Docker build always runs these steps, so the image's hasher is built from source.
 
-**Database.** sqlx is used with runtime queries only (no compile-time checked macros, no `DATABASE_URL` needed). The schema lives in `migrations/` (`0001_init.sql`, `0002_api_tokens.sql`) and is applied by `sqlx::migrate!` at startup; schema changes go into a new numbered file, since applied migrations must not change.
+**Database.** sqlx is used with runtime queries only (no compile-time checked macros, no `DATABASE_URL` needed). The schema lives in `migrations/` (`0001_init.sql`, `0002_api_tokens.sql`, `0003_embed_settings.sql`) and is applied by `sqlx::migrate!` at startup; schema changes go into a new numbered file, since applied migrations must not change.
 
 **Project layout**
 
@@ -813,7 +897,7 @@ The Docker build always runs these steps, so the image's hasher is built from so
 ├── Cargo.toml / Cargo.lock      server crate `kioku` + workspace
 ├── .cargo/config.toml           WASM target flags
 ├── crates/hasher/               BLAKE3 hasher for the browser (wasm32-unknown-unknown)
-├── migrations/                  database schema (0001_init.sql, 0002_api_tokens.sql)
+├── migrations/                  database schema (0001_init.sql, 0002_api_tokens.sql, 0003_embed_settings.sql)
 ├── src/                         server (see Architecture)
 ├── web/                         embedded single-page app
 ├── docs/banner.svg              README banner
@@ -837,6 +921,7 @@ There is no automated test suite in the repository yet.
 - **Direct download links cannot be recalled**: a signed bucket URL stays valid until its lifetime ends (default 5 minutes, at most 24 hours), even after the share is revoked or the account disabled.
 - **Upload tokens are only visible to their owner**; admins cannot list or revoke them (disabling the account stops them).
 - **Previews** cover images, video and audio (as far as the browser can play them) and text/code. Text previews show the first 512 KiB; lines longer than 5,000 characters disable highlighting. Other formats (PDF, office documents, archives, …) are download-only.
+- **No generated thumbnails or video frames**: share-page cards of videos use one static poster image, and other non-image files show the Kioku icon. Custom embed text applies to share pages only; direct links unfurl as the bare media. Unfurlers cache cards (Discord: about 30 minutes), so changes show up with a delay.
 - **Account recovery** works only through an admin password reset; there is no e-mail or self-service reset.
 - **No trash, versioning or deduplication**: deleting a file or folder removes the stored data immediately.
 - **Sessions** have a fixed lifetime from sign-in and are not extended by activity.

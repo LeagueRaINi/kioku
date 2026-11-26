@@ -9,7 +9,7 @@ import { openDialog, confirmDialog } from './dialog.js';
 import { pickFolder } from './folder-picker.js';
 import { toast } from './toast.js';
 
-const LINK_LABEL = { raw: 'Direct file link', page: 'Share page' };
+const LINK_LABEL = { raw: 'Direct file link (media only)', page: 'Share page (custom embed)' };
 const uploadUrl = () => `${location.origin}/api/sharex/upload`;
 
 /** The ShareX custom uploader config (exact shape from the spec). */

@@ -4,7 +4,7 @@ mod preview;
 mod serve;
 
 pub use preview::preview_file;
-pub use serve::serve_file;
+pub use serve::{head_file, serve_file};
 
 use std::collections::HashSet;
 
@@ -38,7 +38,7 @@ pub fn router() -> Router<AppState> {
         .route("/api/folders/{id}", patch(update_folder).delete(delete_folder))
         .route("/api/files/{id}", get(get_file).patch(update_file).delete(delete_file))
         .route("/api/files/{id}/verify", post(verify_file))
-        .route("/api/files/{id}/download", get(download_file))
+        .route("/api/files/{id}/download", get(download_file).head(head_download))
         .route("/api/files/{id}/preview", get(preview_handler))
         .route("/api/preview/theme.css", get(preview::theme_css))
         .route("/api/admin/files", get(admin_files))
@@ -691,6 +691,23 @@ struct DownloadQuery {
     inline: Option<String>,
 }
 
+/// The file behind a download request plus its effective `inline` flag; 409 for corrupt files.
+async fn downloadable(
+    state: &AppState,
+    user: &AuthUser,
+    path: Result<Path<String>, PathRejection>,
+    query: Result<Query<DownloadQuery>, QueryRejection>,
+) -> AppResult<(FileRow, bool)> {
+    let Path(id) = path?;
+    let Query(query) = query?;
+    let file = visible_file(state, user, &id).await?;
+    if file.status == "corrupt" {
+        return Err(AppError::conflict("file_corrupt", "This file failed integrity verification"));
+    }
+    let inline = matches!(query.inline.as_deref(), Some("1" | "true"));
+    Ok((file, inline))
+}
+
 async fn download_file(
     State(state): State<AppState>,
     user: AuthUser,
@@ -698,14 +715,19 @@ async fn download_file(
     query: Result<Query<DownloadQuery>, QueryRejection>,
     headers: HeaderMap,
 ) -> AppResult<Response> {
-    let Path(id) = path?;
-    let Query(query) = query?;
-    let file = visible_file(&state, &user, &id).await?;
-    if file.status == "corrupt" {
-        return Err(AppError::conflict("file_corrupt", "This file failed integrity verification"));
-    }
-    let inline = matches!(query.inline.as_deref(), Some("1" | "true"));
+    let (file, inline) = downloadable(&state, &user, path, query).await?;
     serve_file(&state, &file, &headers, inline, true).await
+}
+
+async fn head_download(
+    State(state): State<AppState>,
+    user: AuthUser,
+    path: Result<Path<String>, PathRejection>,
+    query: Result<Query<DownloadQuery>, QueryRejection>,
+    headers: HeaderMap,
+) -> AppResult<Response> {
+    let (file, inline) = downloadable(&state, &user, path, query).await?;
+    head_file(&state, &file, &headers, inline).await
 }
 
 async fn preview_handler(

@@ -1,8 +1,12 @@
 //! Share links: owner management, admin overview, the public (logged-out) share endpoints, raw
-//! links, and ShareX deletion links.
+//! links, ShareX deletion links, and custom link embeds.
 
+mod embed;
 mod public;
 mod sharex;
+mod unfurl;
+
+pub use unfurl::{LinkPreview, PreviewMedia, link_preview};
 
 use axum::Json;
 use axum::Router;
@@ -47,6 +51,12 @@ pub fn router() -> Router<AppState> {
         .route("/r/{token}", get(public::raw))
         .route("/r/{token}/{filename}", get(public::raw_named))
         .route("/api/sharex/delete/{delete_token}", get(sharex::confirm_page).post(sharex::delete_file))
+        .route(
+            "/api/embed-settings",
+            get(embed::get_settings).put(embed::put_settings).delete(embed::delete_settings),
+        )
+        .route("/api/embed-settings/render", post(embed::render_preview))
+        .route("/api/oembed", get(embed::oembed))
 }
 
 /// Site-relative raw link of a file share: `/r/<token>/<percent-encoded file name>`.

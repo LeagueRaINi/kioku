@@ -4,7 +4,7 @@
 
 use axum::Json;
 use axum::extract::{Path, Query, State};
-use axum::http::{HeaderMap, StatusCode, header};
+use axum::http::{HeaderMap, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum_extra::extract::CookieJar;
 use serde::{Deserialize, Serialize};
@@ -31,7 +31,7 @@ fn share_locked() -> AppError {
 
 /// Resolves `token` to a usable share: exists, not expired, download limit not exhausted, public
 /// shares enabled, owner still active. Anything else is 404 `not_found`.
-async fn load_valid_share(state: &AppState, token: &str) -> AppResult<ShareRow> {
+pub(super) async fn load_valid_share(state: &AppState, token: &str) -> AppResult<ShareRow> {
     if !state.settings().public_shares_enabled {
         return Err(share_not_found());
     }
@@ -369,6 +369,7 @@ pub(super) async fn download(
     State(state): State<AppState>,
     Path((token, file_id)): Path<(String, String)>,
     Query(query): Query<DownloadQuery>,
+    method: Method,
     jar: CookieJar,
     headers: HeaderMap,
 ) -> AppResult<Response> {
@@ -376,22 +377,31 @@ pub(super) async fn download(
     require_unlocked(&state, &share, &jar)?;
     let file = shared_file(&state, &share, &file_id).await?;
     let inline = matches!(query.inline.as_deref(), Some("1" | "true"));
-    serve_shared_file(&state, &share, &file, headers, inline).await
+    serve_shared_file(&state, &share, &file, &method, headers, inline).await
 }
 
 /// Serves a file of a valid, unlocked share with download accounting. Limited shares: every
 /// request counts and is proxied whole, so partial requests cannot fetch the content without
 /// consuming downloads. Unlimited shares may be answered by the storage backend directly.
+/// `HEAD` (routed here by axum's GET routes) answers the proxied response's headers without a
+/// body, never counts, and never redirects (presigned URLs are signed for GET only).
 async fn serve_shared_file(
     state: &AppState,
     share: &ShareRow,
     file: &FileRow,
+    method: &Method,
     mut headers: HeaderMap,
     inline: bool,
 ) -> AppResult<Response> {
-    if share.max_downloads.is_some() {
+    let limited = share.max_downloads.is_some();
+    if limited {
         headers.remove(header::RANGE);
         headers.remove(header::IF_RANGE);
+    }
+    if *method == Method::HEAD {
+        return crate::files::head_file(state, file, &headers, inline).await;
+    }
+    if limited {
         return counted(state, share, crate::files::serve_file(state, file, &headers, inline, false)).await;
     }
     if !counts_as_download(&headers, file.size) {
@@ -400,25 +410,28 @@ async fn serve_shared_file(
     counted(state, share, crate::files::serve_file(state, file, &headers, inline, true)).await
 }
 
-/// `GET /r/{token}`: raw link of a file share.
+/// `GET`/`HEAD /r/{token}`: raw link of a file share.
 pub(super) async fn raw(
     State(state): State<AppState>,
     Path(token): Path<String>,
+    method: Method,
     headers: HeaderMap,
 ) -> AppResult<Response> {
-    serve_raw(&state, &token, headers).await
+    serve_raw(&state, &token, &method, headers).await
 }
 
-/// `GET /r/{token}/{filename}`: raw link with a cosmetic file name.
+/// `GET`/`HEAD /r/{token}/{filename}`: raw link with a cosmetic file name.
 pub(super) async fn raw_named(
     State(state): State<AppState>,
     Path((token, _filename)): Path<(String, String)>,
+    method: Method,
     headers: HeaderMap,
 ) -> AppResult<Response> {
-    serve_raw(&state, &token, headers).await
+    serve_raw(&state, &token, &method, headers).await
 }
 
-async fn serve_raw(state: &AppState, token: &str, headers: HeaderMap) -> AppResult<Response> {
+/// Answers browsers and crawlers alike (no user-agent sniffing).
+async fn serve_raw(state: &AppState, token: &str, method: &Method, headers: HeaderMap) -> AppResult<Response> {
     let share = load_valid_share(state, token).await?;
     let Some(file_id) = share.file_id.as_deref() else {
         return Err(AppError::not_found("File not found"));
@@ -431,7 +444,7 @@ async fn serve_raw(state: &AppState, token: &str, headers: HeaderMap) -> AppResu
             .into_response());
     }
     let file = shared_file(state, &share, file_id).await?;
-    serve_shared_file(state, &share, &file, headers, true).await
+    serve_shared_file(state, &share, &file, method, headers, true).await
 }
 
 /// Records a download, then produces the response; the download is given back if that fails.

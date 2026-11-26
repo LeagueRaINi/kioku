@@ -102,7 +102,7 @@ async fn service_worker(State(state): State<AppState>, method: Method, headers: 
     let file = load("sw.js".to_owned())
         .await?
         .ok_or_else(|| AppError::internal("web/sw.js is missing from the build"))?;
-    let mut response = serve("sw.js", file, &method, &headers, &app_csp(&state));
+    let mut response = serve_embedded("sw.js", file, &method, &headers, &app_csp(&state));
     response
         .headers_mut()
         .insert(HeaderName::from_static("service-worker-allowed"), HeaderValue::from_static("/"));
@@ -241,19 +241,19 @@ fn if_none_match_hits(headers: &HeaderMap, etag: &str) -> bool {
         .any(|tag| tag == "*" || tag == etag)
 }
 
-fn serve(path: &str, file: EmbeddedFile, method: &Method, headers: &HeaderMap, csp: &str) -> Response {
-    let etag = etag_of(&file);
-    let not_modified = if_none_match_hits(headers, &etag);
+/// Answers with `data` (or 304 when `etag` matches `If-None-Match`); `path` decides the content type.
+fn serve(path: &str, data: Cow<'static, [u8]>, etag: &str, method: &Method, headers: &HeaderMap, csp: &str) -> Response {
+    let not_modified = if_none_match_hits(headers, etag);
     let mut response = if not_modified {
         StatusCode::NOT_MODIFIED.into_response()
     } else if *method == Method::HEAD {
         let mut response = Response::new(Body::empty());
-        if let Ok(len) = HeaderValue::from_str(&file.data.len().to_string()) {
+        if let Ok(len) = HeaderValue::from_str(&data.len().to_string()) {
             response.headers_mut().insert(header::CONTENT_LENGTH, len);
         }
         response
     } else {
-        Response::new(Body::from(file.data))
+        Response::new(Body::from(data))
     };
     let response_headers = response.headers_mut();
     if !not_modified {
@@ -261,7 +261,7 @@ fn serve(path: &str, file: EmbeddedFile, method: &Method, headers: &HeaderMap, c
             response_headers.insert(header::CONTENT_TYPE, value);
         }
     }
-    if let Ok(value) = HeaderValue::from_str(&etag) {
+    if let Ok(value) = HeaderValue::from_str(etag) {
         response_headers.insert(header::ETAG, value);
     }
     response_headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
@@ -269,6 +269,12 @@ fn serve(path: &str, file: EmbeddedFile, method: &Method, headers: &HeaderMap, c
         response_headers.insert(header::CONTENT_SECURITY_POLICY, value);
     }
     response
+}
+
+/// Serves an embedded file with its content-hash ETag.
+fn serve_embedded(path: &str, file: EmbeddedFile, method: &Method, headers: &HeaderMap, csp: &str) -> Response {
+    let etag = etag_of(&file);
+    serve(path, file.data, &etag, method, headers, csp)
 }
 
 async fn asset(
@@ -282,7 +288,7 @@ async fn asset(
         return Err(AppError::not_found("Asset not found"));
     }
     let file = load(path.clone()).await?.ok_or_else(|| AppError::not_found("Asset not found"))?;
-    Ok(serve(&path, file, &method, &headers, &app_csp(&state)))
+    Ok(serve_embedded(&path, file, &method, &headers, &app_csp(&state)))
 }
 
 async fn fallback(State(state): State<AppState>, method: Method, uri: Uri, headers: HeaderMap) -> AppResult<Response> {
@@ -296,5 +302,155 @@ async fn fallback(State(state): State<AppState>, method: Method, uri: Uri, heade
     let file = load("index.html".to_owned())
         .await?
         .ok_or_else(|| AppError::internal("web/index.html is missing from the build"))?;
-    Ok(serve("index.html", file, &method, &headers, &app_csp(&state)))
+    let block = link_preview_block(&state, &headers, path).await;
+    let html = String::from_utf8_lossy(&file.data);
+    let body = match html.find("</head>") {
+        Some(at) => format!("{}{block}{}", &html[..at], &html[at..]),
+        None => {
+            tracing::warn!("web/index.html has no </head>; link preview tags not injected");
+            html.into_owned()
+        }
+    };
+    // The body varies by path and settings, so the ETag is derived from the final bytes.
+    let etag = format!("\"{}\"", &blake3::hash(body.as_bytes()).to_hex()[..32]);
+    Ok(serve("index.html", Cow::Owned(body.into_bytes()), &etag, &method, &headers, &app_csp(&state)))
+}
+
+/// Dark theme `--accent: oklch(0.72 0.13 272)` (`--accent-h: 272`) in `web/assets/css/base.css`, as sRGB hex.
+pub const ACCENT_COLOR: &str = "#889ef6";
+const GENERIC_DESCRIPTION: &str = "Self-hosted file sharing with verified, resumable uploads.";
+const GONE_DESCRIPTION: &str = "This link is no longer available.";
+/// Discord's limits for embed titles and descriptions.
+const TITLE_MAX_BYTES: usize = 70;
+const DESCRIPTION_MAX_BYTES: usize = 350;
+/// Per-share `og:site_name` is cut to this many characters.
+const SITE_NAME_MAX_CHARS: usize = 256;
+
+/// `#RRGGBB`.
+fn is_hex_color(value: &str) -> bool {
+    value.len() == 7 && value.starts_with('#') && value[1..].bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn escape_attr(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for c in value.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+/// Longest prefix of `value` that fits in `max` bytes and ends on a char boundary.
+fn truncate_bytes(value: &str, max: usize) -> &str {
+    if value.len() <= max {
+        return value;
+    }
+    let mut end = max;
+    while !value.is_char_boundary(end) {
+        end -= 1;
+    }
+    &value[..end]
+}
+
+struct MetaBlock(String);
+
+impl MetaBlock {
+    fn property(&mut self, property: &str, content: &str) {
+        self.0.push_str(&format!("    <meta property=\"{property}\" content=\"{}\" />\n", escape_attr(content)));
+    }
+
+    fn name(&mut self, name: &str, content: &str) {
+        self.0.push_str(&format!("    <meta name=\"{name}\" content=\"{}\" />\n", escape_attr(content)));
+    }
+
+    fn image(&mut self, url: &str, width: u32, height: u32) {
+        self.property("og:image", url);
+        self.property("og:image:width", &width.to_string());
+        self.property("og:image:height", &height.to_string());
+    }
+
+    /// `og:title`, `og:description` and `description`, each only when non-empty (Discord limits applied).
+    fn text(&mut self, title: &str, description: &str) {
+        if !title.is_empty() {
+            self.property("og:title", truncate_bytes(title, TITLE_MAX_BYTES));
+        }
+        if !description.is_empty() {
+            let description = truncate_bytes(description, DESCRIPTION_MAX_BYTES);
+            self.property("og:description", description);
+            self.name("description", description);
+        }
+    }
+}
+
+/// Open Graph / Twitter / description tags for the SPA document at `path`. Cookies are never
+/// consulted; only `/s/{token}` costs a lookup.
+async fn link_preview_block(state: &AppState, headers: &HeaderMap, path: &str) -> String {
+    use crate::shares::{LinkPreview, PreviewMedia};
+
+    let site_name = state.settings().site_name.clone();
+    let base = crate::auth::public_base_url(state, headers);
+    let icon = format!("{base}/assets/img/icons/icon-512.png");
+    let mut block = MetaBlock(String::with_capacity(1024));
+    let mut theme_color = ACCENT_COLOR.to_owned();
+
+    let share_token = path.strip_prefix("/s/").filter(|t| !t.is_empty() && !t.contains('/'));
+    match share_token {
+        Some(token) => match crate::shares::link_preview(state, token).await {
+            Some(LinkPreview { site_name: share_site_name, author, title, description, color, image_only, media }) => {
+                let provider = if share_site_name.is_empty() { &site_name } else { &share_site_name };
+                let provider: String = provider.chars().take(SITE_NAME_MAX_CHARS).collect();
+                block.property("og:site_name", &provider);
+                block.property("og:url", &format!("{base}{path}"));
+                if let Some(color) = color.filter(|c| is_hex_color(c)) {
+                    theme_color = color;
+                }
+                block.text(&title, &description);
+                if !author.is_empty() {
+                    let token_query = percent_encoding::utf8_percent_encode(token, percent_encoding::NON_ALPHANUMERIC);
+                    let href = escape_attr(&format!("{base}/api/oembed?token={token_query}"));
+                    block.0.push_str(&format!(
+                        "    <link rel=\"alternate\" type=\"application/json+oembed\" href=\"{href}\" />\n"
+                    ));
+                }
+                match media {
+                    PreviewMedia::Image { raw_path, mime } => {
+                        block.property("og:image", &format!("{base}{raw_path}"));
+                        block.property("og:image:type", &mime);
+                        block.name("twitter:card", if image_only { "photo" } else { "summary_large_image" });
+                    }
+                    PreviewMedia::Video { raw_path, mime } => {
+                        let url = format!("{base}{raw_path}");
+                        block.property("og:type", "video.other");
+                        block.property("og:video", &url);
+                        block.property("og:video:secure_url", &url);
+                        block.property("og:video:type", &mime);
+                        block.image(&format!("{base}/assets/img/og/video-poster.png"), 1280, 720);
+                        block.name("twitter:card", "player");
+                    }
+                    PreviewMedia::None => block.image(&icon, 512, 512),
+                }
+            }
+            None => {
+                block.property("og:site_name", &site_name);
+                block.property("og:url", &format!("{base}{path}"));
+                block.text(&site_name, GONE_DESCRIPTION);
+            }
+        },
+        None => {
+            block.property("og:site_name", &site_name);
+            block.property("og:url", &format!("{base}{path}"));
+            block.text(&site_name, GENERIC_DESCRIPTION);
+            block.image(&icon, 512, 512);
+        }
+    }
+    // Last theme-color in the document: Discord uses it as the embed accent; browsers keep the
+    // media-qualified pair already in index.html.
+    block.name("theme-color", &theme_color);
+    block.0
 }
