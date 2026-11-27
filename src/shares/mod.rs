@@ -14,7 +14,6 @@ use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::response::Response;
 use axum::routing::{delete, get, post};
-use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 use serde::{Deserialize, Serialize};
 
 use crate::auth::{AdminUser, AuthUser};
@@ -28,13 +27,11 @@ use crate::zip::{ZipFilter, folder_zip_response};
 /// Longest accepted share password (characters).
 const MAX_PASSWORD_CHARS: usize = 256;
 const SECONDS_PER_DAY: i64 = 86_400;
-/// Random bytes of a share token (hex-encoded in URLs).
-const SHARE_TOKEN_BYTES: usize = 16;
+/// Characters of a share code (base62, ≈ 59.5 bits): `/s/<code>`, `/r/<code>.<ext>`. Links made
+/// before codes existed carry 32 hex characters and keep working.
+const SHARE_CODE_LEN: usize = 10;
 /// Random bytes of a ShareX deletion token.
 const DELETE_TOKEN_BYTES: usize = 24;
-
-/// RFC 3986 path-segment characters left unencoded (unreserved set).
-const PATH_SEGMENT: &AsciiSet = &NON_ALPHANUMERIC.remove(b'-').remove(b'.').remove(b'_').remove(b'~');
 
 pub fn router() -> Router<AppState> {
     Router::new()
@@ -59,9 +56,17 @@ pub fn router() -> Router<AppState> {
         .route("/api/oembed", get(embed::oembed))
 }
 
-/// Site-relative raw link of a file share: `/r/<token>/<percent-encoded file name>`.
+/// Site-relative raw link of a file share: `/r/<token>` plus the file's extension (`.png`) when it
+/// is short and alphanumeric. The extension is cosmetic; chat apps and ShareX like seeing it.
 pub fn raw_path(token: &str, file_name: &str) -> String {
-    format!("/r/{token}/{}", utf8_percent_encode(file_name, PATH_SEGMENT))
+    let ext = std::path::Path::new(file_name)
+        .extension()
+        .and_then(|e| e.to_str())
+        .filter(|e| (1..=16).contains(&e.len()) && e.bytes().all(|b| b.is_ascii_alphanumeric()));
+    match ext {
+        Some(ext) => format!("/r/{token}.{ext}"),
+        None => format!("/r/{token}"),
+    }
 }
 
 /// Stored form (`shares.delete_token_hash`) of a ShareX deletion token.
@@ -128,7 +133,7 @@ pub async fn create_upload_share(
     };
     let expires_at = resolve_expiry(&settings, now, requested)?;
     let id = util::new_id();
-    let token = util::new_token(SHARE_TOKEN_BYTES);
+    let token = util::new_code(SHARE_CODE_LEN);
     let delete_token = util::new_token(DELETE_TOKEN_BYTES);
     sqlx::query(
         "INSERT INTO shares (id, token, owner_id, file_id, folder_id, password_hash, expires_at, max_downloads, \
@@ -308,7 +313,7 @@ async fn create_share(
     };
 
     let id = util::new_id();
-    let token = util::new_token(SHARE_TOKEN_BYTES);
+    let token = util::new_code(SHARE_CODE_LEN);
     sqlx::query(
         "INSERT INTO shares (id, token, owner_id, file_id, folder_id, password_hash, expires_at, max_downloads, \
                              download_count, created_at) \

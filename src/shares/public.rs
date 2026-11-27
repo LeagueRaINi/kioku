@@ -410,17 +410,20 @@ async fn serve_shared_file(
     counted(state, share, crate::files::serve_file(state, file, &headers, inline, true)).await
 }
 
-/// `GET`/`HEAD /r/{token}`: raw link of a file share.
+/// `GET`/`HEAD /r/{token}` and `/r/{token}.{ext}`: raw link of a file share (the extension is
+/// cosmetic; tokens never contain a dot).
 pub(super) async fn raw(
     State(state): State<AppState>,
     Path(token): Path<String>,
     method: Method,
     headers: HeaderMap,
 ) -> AppResult<Response> {
-    serve_raw(&state, &token, &method, headers).await
+    let token = token.split_once('.').map_or(token.as_str(), |(token, _ext)| token);
+    serve_raw(&state, token, &method, headers).await
 }
 
-/// `GET`/`HEAD /r/{token}/{filename}`: raw link with a cosmetic file name.
+/// `GET`/`HEAD /r/{token}/{filename}`: raw link with a cosmetic file name (links made before
+/// short codes).
 pub(super) async fn raw_named(
     State(state): State<AppState>,
     Path((token, _filename)): Path<(String, String)>,

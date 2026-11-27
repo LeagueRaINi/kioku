@@ -15,7 +15,7 @@ The name is Japanese: 記憶 (*kioku*) means "memory". In the upload view, uploa
 - **Pluggable storage, managed in the UI.** Admin → Storage adds Cloudflare R2, S3-compatible buckets or extra local directories at runtime, tests the connection, and picks the default backend for new uploads. R2/S3 backends can let the bucket deliver downloads directly through short-lived signed links. Storage credentials are encrypted at rest with a master key that is not kept in the database.
 - **Accounts with admin approval**, roles (admin / user), per-user quotas, account disabling, password resets.
 - **Share links** for files and folders: optional password, expiry, download limit (file shares), folder browsing and ZIP download for recipients, no account needed.
-- **ShareX and upload tokens**: personal tokens for ShareX, `curl` and scripts, a downloadable `.sxcu` config, one-request uploads that return a direct file link (`/r/<token>/<name>`) or a share page link plus a deletion link.
+- **ShareX and upload tokens**: personal tokens for ShareX, `curl` and scripts, a downloadable `.sxcu` config, one-request uploads that return a direct file link (`/r/<code>.<ext>`) or a share page link plus a deletion link.
 - **Link previews and Discord embeds**: share pages carry Open Graph tags rendered on the server, so Discord and other apps show a card with name, size and owner, the image or a video player; every user can customize their cards with templates, color and author.
 - **Previews**: images, video and audio in the browser (with Range support); text and source code with server-side syntax highlighting.
 - **Installable web app (PWA)**: install it on desktop or mobile, open the app shell offline, and send files from other apps with "Share → Kioku" (Chromium on Android and desktop).
@@ -123,7 +123,7 @@ Set `KIOKU_ADMIN_PASSWORD` (8–256 characters) beforehand to choose the passwor
 2. **Approve registrations.** By default visitors can register at `/register`, and new accounts stay *pending* until an admin approves them under **Admin → Users** (filter by *Pending*, then **Approve**). The same menu enables/disables accounts, switches roles, sets per-user quotas, resets passwords and deletes users. Registration and approval can be switched off in **Admin → Settings**.
 3. **Upload.** In **Files**, use **Upload files**, **Upload folder**, or drop files and folders onto the file list. Folder structure is recreated on the server. The upload panel shows progress per file and per folder, and offers pause, resume, retry and cancel. A file shows the status *verifying* until the server has re-checked the stored copy, then *verified*.
 4. **Organize.** Create folders, rename, move (to another folder or the root), delete, search by name, switch between list and grid view, sort by name, size, modified date or status. Folders can be downloaded as ZIP.
-5. **Share.** **Share…** on a file or folder creates a link `/s/<token>` with an optional expiry (1 day, 7 days, 30 days, never, or custom), password, and download limit (files only). For file shares without a password, **Copy direct link** copies the raw link `/r/<token>/<file name>`. **Shares** lists your links and lets you revoke them.
+5. **Share.** **Share…** on a file or folder creates a link `/s/<code>` with an optional expiry (1 day, 7 days, 30 days, never, or custom), password, and download limit (files only). For file shares without a password, **Copy direct link** copies the raw link `/r/<code>.<ext>`. **Shares** lists your links and lets you revoke them.
 6. **Preview.** **Preview** opens images, video, audio and text/code files in a dialog. **Details** shows the size, the SHA-256 checksum, the BLAKE3 root hash and how the file was verified, and offers **Verify again** (local storage) or **Deep verify** (files verified by bucket checksums), see [Uploads and integrity](#uploads-and-integrity).
 7. **Storage (optional).** Under **Admin → Storage**, add R2, S3-compatible or extra local backends and choose the default for new uploads. See [Storage backends](#storage-backends).
 8. **ShareX (optional).** Under **Account → ShareX & upload tokens**, create an upload token and download the ShareX config. See [ShareX and upload tokens](#sharex-and-upload-tokens).
@@ -289,7 +289,7 @@ With direct downloads on, Kioku checks access, share validity and download limit
 
 - downloads by owners and admins, including the inline image/video/audio previews (`/api/files/{id}/download`);
 - downloads and image/video/audio previews through share links without a download limit (`/api/public/shares/{token}/files/{file_id}/download`);
-- raw links `/r/<token>[/<file name>]`.
+- raw links `/r/<code>.<ext>` (the browser's address bar then shows the presigned bucket URL).
 
 The URL is signed locally (AWS SigV4 query signature, no request to the bucket) and carries signed `response-content-type` (the file's MIME type) and `response-content-disposition` overrides (`inline` for image/video/audio views, otherwise `attachment`, with the RFC 5987-encoded file name), so the bucket answers with the right headers although objects are stored without metadata. The bucket itself stays private.
 
@@ -433,8 +433,8 @@ sequenceDiagram
 
 ## Share links
 
-- A share points to exactly one file or one folder of the owner. The link is `/s/<token>` with a random 128-bit token (32 hex characters). It works without an account.
-- **Raw links** `/r/<token>` and `/r/<token>/<file name>` (the name part is cosmetic) serve the file of a **file** share directly, e.g. for embedding or for ShareX. The share dialog and the share list offer them as **Copy direct link** for file shares without a password. They follow the same validity and counting rules as share downloads; a password-protected share redirects to its page `/s/<token>`, a folder share answers 404, and a file that is not verified yet answers `409 file_not_verified`. Images, video and audio are sent inline, everything else as a download. Crawlers get exactly the same answers as browsers.
+- A share points to exactly one file or one folder of the owner. The link is `/s/<code>` with a random 10-character code from `[0-9A-Za-z]` (about 59.5 bits, case-sensitive). Links created before short codes carry 32 hex characters and keep working. It works without an account.
+- **Raw links** `/r/<code>.<ext>` (the extension of the file name, left out when it is not short and alphanumeric; it is cosmetic) serve the file of a **file** share directly, e.g. for embedding or for ShareX. `/r/<code>` without extension and the older form `/r/<token>/<file name>` work too. The share dialog and the share list offer them as **Copy direct link** for file shares without a password. They follow the same validity and counting rules as share downloads; a password-protected share redirects to its page `/s/<code>`, a folder share answers 404, and a file that is not verified yet answers `409 file_not_verified`. Images, video and audio are sent inline, everything else as a download. Crawlers get exactly the same answers as browsers.
 - **`HEAD` requests** to raw links and share downloads return the headers of the proxied response (content type, length, disposition, `Accept-Ranges`) without a body. They never count as a download and are never redirected to a bucket.
 - **Password** (optional, up to 256 characters): stored as an Argon2id hash. A correct password sets an `HttpOnly` unlock cookie `kioku_share_<share id>` for 24 hours, a BLAKE3 keyed MAC over the share id and its password hash. Unlock attempts are rate-limited per share and client IP.
 - **Expiry** (optional): bounded by *Maximum share lifetime* when that setting is non-zero.
@@ -549,7 +549,7 @@ When a Kioku link is pasted into Discord, or any other app that unfurls links, t
 
 | Link | Preview |
 |---|---|
-| Direct link `/r/<token>/<name>` to an image | The image itself (the file is sent inline with its own content type); no text. |
+| Direct link `/r/<code>.<ext>` to an image | The image itself (the file is sent inline with its own content type); no text. |
 | Direct link to a video or audio file | The app's inline player for the file (Discord: video needs HTTPS). |
 | Direct link to any other file | No card: the file is sent as a download (`Content-Disposition: attachment`). |
 | Share page `/s/<token>` of a PNG, GIF, JPEG, WebP or AVIF image | Card with the owner's [custom embed](#custom-embeds) text and the image large below it, or the image alone when *Show images and videos without the text card* is on. |
@@ -941,7 +941,7 @@ JSON in and out; errors are `{"error":{"code":"snake_case","message":"…"}}`. A
 
 | Method | Path | Access | Purpose |
 |---|---|---|---|
-| `POST`, `GET` | `/api/shares` | user | Create a share; list own shares. Share objects carry `raw_url` (`/r/<token>/<file name>`) for file shares without a password, otherwise `null`. |
+| `POST`, `GET` | `/api/shares` | user | Create a share; list own shares. Share objects carry `raw_url` (`/r/<code>.<ext>`) for file shares without a password, otherwise `null`. |
 | `DELETE` | `/api/shares/{id}` | owner/admin | Revoke. |
 | `GET` | `/api/public/shares/{token}` | public | Share metadata (file details once unlocked). |
 | `POST` | `/api/public/shares/{token}/unlock` | public | Submit the share password; sets the unlock cookie. |
