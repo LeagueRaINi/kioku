@@ -20,7 +20,7 @@ export function mount(root, ctx) {
 
   let notice = null;
   if (ctx.query.get('registered') === '1') {
-    notice = h('p', { class: 'auth-notice auth-notice--success', role: 'status' }, icon('check-circle', { size: 18 }), h('span', null, 'Account created. You can sign in now.'));
+    notice = h('p', { class: 'auth-notice auth-notice--success', role: 'status', 'data-quiet': '' }, icon('check-circle', { size: 18 }), h('span', null, 'Account created. You can sign in now.'));
   }
 
   const form = h(
@@ -62,9 +62,9 @@ export function mount(root, ctx) {
   const card = h(
     'section',
     { class: 'auth-card' },
-    h('div', { class: 'auth-card__head' }, logoMark(28), h('h1', { class: 'auth-card__title' }, `Sign in to ${site}`), h('p', { class: 'auth-card__sub muted' }, 'Fast, verified file sharing.')),
+    h('div', { class: 'auth-card__head', 'data-quiet': '' }, logoMark(28), h('h1', { class: 'auth-card__title' }, `Sign in to ${site}`), h('p', { class: 'auth-card__sub muted' }, 'Fast, verified file sharing.')),
     form,
-    store.config?.registration_enabled ? h('p', { class: 'auth-card__foot muted' }, 'No account yet? ', h('a', { href: '/register' }, 'Create one')) : null,
+    store.config?.registration_enabled ? h('p', { class: 'auth-card__foot muted', 'data-quiet': '' }, 'No account yet? ', h('a', { href: '/register' }, 'Create one')) : null,
   );
 
   root.append(h('div', { class: 'auth-page' }, bar.el, h('div', { class: 'auth-page__center' }, card)));

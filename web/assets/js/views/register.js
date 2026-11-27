@@ -89,7 +89,7 @@ export function mount(root, ctx) {
       card,
       h(
         'div',
-        { class: 'auth-pending' },
+        { class: 'auth-pending', 'data-quiet': '' },
         h('div', { class: 'auth-pending__icon' }, icon('clock', { size: 30 })),
         h('h1', { class: 'auth-card__title' }, 'Awaiting approval'),
         h('p', { class: 'muted' }, 'Thanks, ', h('strong', null, name), `. Your account was created and is now awaiting administrator approval. You'll be able to sign in to ${site} once an administrator approves it.`),
@@ -100,9 +100,9 @@ export function mount(root, ctx) {
 
   mountEl(
     card,
-    h('div', { class: 'auth-card__head' }, logoMark(28), h('h1', { class: 'auth-card__title' }, 'Create your account'), h('p', { class: 'auth-card__sub muted' }, `Join ${site}.`)),
+    h('div', { class: 'auth-card__head', 'data-quiet': '' }, logoMark(28), h('h1', { class: 'auth-card__title' }, 'Create your account'), h('p', { class: 'auth-card__sub muted' }, `Join ${site}.`)),
     form,
-    h('p', { class: 'auth-card__foot muted' }, 'Already have an account? ', h('a', { href: '/login' }, 'Sign in')),
+    h('p', { class: 'auth-card__foot muted', 'data-quiet': '' }, 'Already have an account? ', h('a', { href: '/login' }, 'Sign in')),
   );
   requestAnimationFrame(() => username.focus());
   return () => bar.dispose();

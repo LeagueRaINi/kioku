@@ -3,6 +3,10 @@
 // energized (wider influence, continuous ripples from the pointer). The rAF loop only runs while
 // there is energy in the system and stops when idle. Used on the standalone pages (fixed behind the
 // page) and inside the in-app file drag-over overlay. Pointer input arrives from js/effects.js.
+//
+// Text that sits directly on the field (elements marked `data-quiet`) gets no backdrop box: dots
+// thin out around the words themselves. Each dot's opacity follows its distance to the nearest text
+// line box (or icon), so the clearing follows the shape of the text with soft, rounded edges.
 import { onThemeChange } from '../theme.js';
 
 const MAX_DOTS = 6000;
@@ -13,6 +17,11 @@ const PUSH = 7;
 const STIFFNESS = 0.12;
 const DAMPING = 0.78;
 const BUCKETS = 7;
+/** Quiet zones: fully clear within QUIET_INNER px of text, back to full strength QUIET_FEATHER px further out. */
+const QUIET_INNER = 6;
+const QUIET_FEATHER = 30;
+/** Opacity levels a dot can take near text (drawn as separate passes, so batching survives). */
+const QUIET_LEVELS = [0.2, 0.45, 0.7, 1];
 
 const reducedMotion = matchMedia('(prefers-reduced-motion: reduce)');
 const fields = new Set();
@@ -96,8 +105,73 @@ export class DotField {
       else this.wake();
     };
     document.addEventListener('visibilitychange', this.onVisibility);
+    // Quiet zones move with scrolling, layout changes and late-loading fonts.
+    this.onScroll = () => this.requestQuiet();
+    document.addEventListener('scroll', this.onScroll, { capture: true, passive: true });
+    this.mo = new MutationObserver(() => this.requestQuiet());
+    this.mo.observe(host, { childList: true, subtree: true, characterData: true });
+    document.fonts?.ready.then(() => this.requestQuiet());
+    this.quietFrame = 0;
     fields.add(this);
     this.layout();
+  }
+
+  /** Recompute the quiet map on the next frame (coalesced). */
+  requestQuiet() {
+    if (!this.canvas || this.quietFrame) return;
+    this.quietFrame = requestAnimationFrame(() => {
+      this.quietFrame = 0;
+      this.measureQuiet();
+      this.draw();
+    });
+  }
+
+  /** Line boxes of the text (and icons) inside `data-quiet` elements, in canvas coordinates. */
+  quietRects() {
+    const rects = [];
+    const origin = this.fixed ? { left: 0, top: 0 } : this.canvas.getBoundingClientRect();
+    const push = (r) => {
+      if (r.width > 0 && r.height > 0) rects.push([r.left - origin.left, r.top - origin.top, r.right - origin.left, r.bottom - origin.top]);
+    };
+    const range = document.createRange();
+    for (const el of this.host.querySelectorAll('[data-quiet]')) {
+      const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
+      for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+        if (!node.data.trim()) continue;
+        range.selectNodeContents(node);
+        for (const r of range.getClientRects()) push(r);
+      }
+      for (const media of el.querySelectorAll('svg, img, button, a.btn')) push(media.getBoundingClientRect());
+    }
+    return rects;
+  }
+
+  /** Per-dot opacity level index into QUIET_LEVELS (255 = hidden) from the distance to the nearest text box. */
+  measureQuiet() {
+    if (!this.canvas || !this.bx) return;
+    const { bx, by } = this;
+    const n = bx.length;
+    const quiet = this.quiet;
+    quiet.fill(QUIET_LEVELS.length - 1);
+    const rects = this.quietRects();
+    if (!rects.length) return;
+    const reach = QUIET_INNER + QUIET_FEATHER;
+    for (let i = 0; i < n; i++) {
+      const x = bx[i];
+      const y = by[i];
+      let best = Infinity;
+      for (const [l, t, r, b] of rects) {
+        if (x < l - reach || x > r + reach || y < t - reach || y > b + reach) continue;
+        const dx = x < l ? l - x : x > r ? x - r : 0;
+        const dy = y < t ? t - y : y > b ? y - b : 0;
+        const d = Math.hypot(dx, dy);
+        if (d < best) best = d;
+      }
+      if (best >= reach) continue;
+      const f = Math.max(0, best - QUIET_INNER) / QUIET_FEATHER;
+      const s = f * f * (3 - 2 * f); // smoothstep
+      quiet[i] = s < 0.08 ? 255 : Math.min(QUIET_LEVELS.length - 1, Math.floor(s * QUIET_LEVELS.length));
+    }
   }
 
   layout() {
@@ -122,6 +196,7 @@ export class DotField {
     this.vx = new Float32Array(n);
     this.vy = new Float32Array(n);
     this.glow = new Float32Array(n);
+    this.quiet = new Uint8Array(n);
     const offX = (r.width - (cols - 1) * pitch) / 2;
     const offY = (r.height - (rows - 1) * pitch) / 2;
     let i = 0;
@@ -132,35 +207,41 @@ export class DotField {
         i++;
       }
     }
+    this.measureQuiet();
     this.draw();
     if (this.dragging) this.wake();
   }
 
   draw() {
     if (!this.canvas || !this.bx) return;
-    const { ctx, bx, by, ox, oy, glow } = this;
+    const { ctx, bx, by, ox, oy, glow, quiet } = this;
     ctx.clearRect(0, 0, this.width, this.height);
     const n = bx.length;
-    for (let b = 0; b < BUCKETS; b++) {
-      const { fill, radius } = buckets[b];
-      ctx.beginPath();
-      let any = false;
-      for (let i = 0; i < n; i++) {
-        const g = glow[i];
-        const bucket = g <= 0.02 ? 0 : Math.min(BUCKETS - 1, 1 + Math.floor(g * (BUCKETS - 1)));
-        if (bucket !== b) continue;
-        const x = bx[i] + ox[i];
-        const y = by[i] + oy[i];
-        const rr = radius * (1 + g * 0.6);
-        ctx.moveTo(x + rr, y);
-        ctx.arc(x, y, rr, 0, Math.PI * 2);
-        any = true;
-      }
-      if (any) {
-        ctx.fillStyle = fill;
-        ctx.fill();
+    for (let level = 0; level < QUIET_LEVELS.length; level++) {
+      ctx.globalAlpha = QUIET_LEVELS[level];
+      for (let b = 0; b < BUCKETS; b++) {
+        const { fill, radius } = buckets[b];
+        ctx.beginPath();
+        let any = false;
+        for (let i = 0; i < n; i++) {
+          if (quiet[i] !== level) continue;
+          const g = glow[i];
+          const bucket = g <= 0.02 ? 0 : Math.min(BUCKETS - 1, 1 + Math.floor(g * (BUCKETS - 1)));
+          if (bucket !== b) continue;
+          const x = bx[i] + ox[i];
+          const y = by[i] + oy[i];
+          const rr = radius * (1 + g * 0.6);
+          ctx.moveTo(x + rr, y);
+          ctx.arc(x, y, rr, 0, Math.PI * 2);
+          any = true;
+        }
+        if (any) {
+          ctx.fillStyle = fill;
+          ctx.fill();
+        }
       }
     }
+    ctx.globalAlpha = 1;
   }
 
   step(now) {
@@ -290,6 +371,9 @@ export class DotField {
     this.stop();
     this.ro.disconnect();
     document.removeEventListener('visibilitychange', this.onVisibility);
+    document.removeEventListener('scroll', this.onScroll, { capture: true });
+    this.mo.disconnect();
+    cancelAnimationFrame(this.quietFrame);
     this.canvas.remove();
     this.canvas = null;
     fields.delete(this);

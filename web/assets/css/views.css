@@ -283,19 +283,12 @@
     flex-direction: column;
     gap: var(--space-3);
     animation: rise var(--dur-3) var(--ease) both;
-    /* Loose text (heading, notices, footer) gets no visible box: a backdrop in the page color that
-       feathers out, so the dots fade away around the words instead of stopping at a hard edge. */
-    & > * {
-      position: relative;
-      background: var(--bg);
-      border-radius: var(--r-panel);
-      box-shadow: 0 0 18px 4px var(--bg);
-    }
-    /* Bordered panels are real surfaces: crisp edge, no halo, drawn above their neighbours' halos. */
+    /* Loose text (heading, notices, footer) has no box at all: the dot field thins out around the
+       words themselves (`data-quiet`, see components/reactive-bg.js). Only bordered panels are surfaces. */
     & > .auth-card__form,
     & > .empty-state {
-      z-index: 1;
-      box-shadow: none;
+      background: var(--bg);
+      border-radius: var(--r-panel);
     }
     & > .empty-state {
       border: 1px solid var(--line);
