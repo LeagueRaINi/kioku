@@ -24,7 +24,7 @@ export class HashPool {
       slot.task = null;
       if (task && e.data.id === task.id) {
         if (e.data.error) task.reject(new HashError(e.data.error, e.data.name));
-        else task.resolve({ hash: e.data.hash, sha256: e.data.sha256 ?? null, buffer: e.data.buffer });
+        else task.resolve({ hash: e.data.hash, md5: e.data.md5 ?? null, buffer: e.data.buffer });
       }
       this.dispatch();
     });
@@ -60,7 +60,7 @@ export class HashPool {
     });
   }
 
-  /** Read + hash a Blob slice in a worker → {hash: BLAKE3 hex, sha256: hex, buffer} (buffer = the chunk bytes). */
+  /** Read + hash a Blob slice in a worker → {hash: BLAKE3 hex, md5: hex, buffer} (buffer = the chunk bytes). */
   hashBlob(blob) {
     return this.run({ blob });
   }

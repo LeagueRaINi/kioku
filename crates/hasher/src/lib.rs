@@ -1,16 +1,18 @@
-//! BLAKE3 + SHA-256 hasher for the browser (`wasm32-unknown-unknown`), exposed through a raw C ABI.
+//! BLAKE3 + MD5 + SHA-256 hasher for the browser (`wasm32-unknown-unknown`), exposed through a raw C ABI.
 //!
 //! Exports:
 //! - `memory`
 //! - `alloc(len) -> ptr`, `dealloc(ptr, len)`
 //! - `hash(ptr, len, out)`: 32-byte BLAKE3 digest (root hash, chunk hash)
-//! - `hash2(ptr, len, out)`: 64 bytes = BLAKE3 ‖ SHA-256 of the same buffer, in one pass
+//! - `hash2(ptr, len, out)`: 48 bytes = BLAKE3 (32) ‖ MD5 (16) of the same buffer, in one pass
+//!   (chunk hash + the part MD5 object stores check as `Content-MD5`)
 //! - `sha256_new() -> handle`, `sha256_update(handle, ptr, len)`, `sha256_finish(handle, out)`,
 //!   `sha256_free(handle)`: streaming SHA-256 (whole-file checksum). `finish` writes 32 bytes and
 //!   leaves the handle allocated (finishing again yields the digest of empty input); `free` releases it.
 //!
 //! Pointers and handles are 32-bit offsets into linear memory; 0 means failure / no handle.
 
+use md5::Md5;
 use sha2::{Digest, Sha256};
 use std::alloc::Layout;
 
@@ -72,21 +74,21 @@ pub extern "C" fn hash(ptr: u32, len: u32, out: u32) {
     }
 }
 
-/// Writes 64 bytes to `out`: the BLAKE3 digest of `[ptr, ptr + len)` followed by its SHA-256.
+/// Writes 48 bytes to `out`: the BLAKE3 digest of `[ptr, ptr + len)` followed by its MD5.
 #[unsafe(no_mangle)]
 pub extern "C" fn hash2(ptr: u32, len: u32, out: u32) {
     // SAFETY: the caller passes a live input range.
     let data = unsafe { input(ptr, len) };
     let mut b3 = blake3::Hasher::new();
-    let mut sha = Sha256::new();
+    let mut md5 = Md5::new();
     for block in data.chunks(BLOCK) {
         b3.update(block);
-        sha.update(block);
+        md5.update(block);
     }
-    let mut both = [0u8; 64];
+    let mut both = [0u8; 48];
     both[..32].copy_from_slice(b3.finalize().as_bytes());
-    both[32..].copy_from_slice(&sha.finalize());
-    // SAFETY: the caller passes 64 writable output bytes that do not overlap the input.
+    both[32..].copy_from_slice(&md5.finalize());
+    // SAFETY: the caller passes 48 writable output bytes that do not overlap the input.
     unsafe { write_out(&both, out) }
 }
 

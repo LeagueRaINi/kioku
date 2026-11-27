@@ -1680,6 +1680,7 @@ dependencies = [
  "governor",
  "hex",
  "http-range-header",
+ "md-5",
  "mimalloc",
  "mime_guess",
  "object_store",
@@ -1707,6 +1708,7 @@ name = "kioku-hasher"
 version = "0.1.0"
 dependencies = [
  "blake3",
+ "md-5",
  "sha2",
 ]
 

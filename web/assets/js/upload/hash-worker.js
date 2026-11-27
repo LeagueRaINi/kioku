@@ -1,7 +1,7 @@
 // Module worker: hashes with the WASM hasher.
-// Message in:  {id, blob}               → chunk: one pass BLAKE3 + SHA-256 (`hash2`)
+// Message in:  {id, blob}               → chunk: one pass BLAKE3 + MD5 (`hash2`)
 //              {id, bytes: ArrayBuffer} → root hash: BLAKE3 only (`hash`)
-// Message out: {id, hash: hex, sha256?: hex, buffer: ArrayBuffer (transferred)} | {id, error, name}
+// Message out: {id, hash: hex, md5?: hex, buffer: ArrayBuffer (transferred)} | {id, error, name}
 
 let wasm = null;
 let bufPtr = 0;
@@ -10,7 +10,7 @@ let outPtr = 0;
 
 const ready = WebAssembly.instantiateStreaming(fetch('/assets/wasm/hasher.wasm', { credentials: 'same-origin' })).then(({ instance }) => {
   wasm = instance.exports;
-  outPtr = wasm.alloc(64);
+  outPtr = wasm.alloc(48);
   if (!outPtr) throw new Error('WASM allocation failed');
 });
 
@@ -56,8 +56,8 @@ self.addEventListener('message', async (e) => {
     const buffer = await blob.arrayBuffer();
     const len = load(new Uint8Array(buffer));
     wasm.hash2(bufPtr, len, outPtr);
-    const out = new Uint8Array(wasm.memory.buffer, outPtr, 64);
-    self.postMessage({ id, hash: toHex(out.subarray(0, 32)), sha256: toHex(out.subarray(32, 64)), buffer }, [buffer]);
+    const out = new Uint8Array(wasm.memory.buffer, outPtr, 48);
+    self.postMessage({ id, hash: toHex(out.subarray(0, 32)), md5: toHex(out.subarray(32, 48)), buffer }, [buffer]);
   } catch (err) {
     const name = err && err.name ? err.name : 'Error';
     self.postMessage({ id, error: err && err.message ? err.message : String(err), name });

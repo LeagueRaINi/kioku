@@ -613,7 +613,7 @@ export class UploadManager extends EventTarget {
     const start = i * t.chunkSize;
     const len = t.chunkLength(i);
     this.pool.hashBlob(t.file.slice(start, start + len)).then(
-      ({ hash, sha256, buffer }) => {
+      ({ hash, md5, buffer }) => {
         if (t.gen !== gen) {
           this.buffers--;
           this.schedule();
@@ -630,7 +630,7 @@ export class UploadManager extends EventTarget {
           this.buffers--;
           this.chunkDone(t, i);
         } else {
-          this.sendQueue.push({ task: t, idx: i, hash, sha256, buffer, gen, len });
+          this.sendQueue.push({ task: t, idx: i, hash, md5, buffer, gen, len });
         }
         this.schedule();
       },
@@ -663,7 +663,7 @@ export class UploadManager extends EventTarget {
     xhr.open('PUT', `/api/uploads/${encodeURIComponent(t.uploadId)}/chunks/${idx}`);
     xhr.setRequestHeader('Content-Type', 'application/octet-stream');
     xhr.setRequestHeader('X-Chunk-Hash', hash);
-    if (job.sha256) xhr.setRequestHeader('X-Chunk-Sha256', job.sha256);
+    if (job.md5) xhr.setRequestHeader('X-Chunk-Md5', job.md5);
     xhr.upload.addEventListener('progress', (e) => {
       if (t.gen === gen && !settled) {
         t.inflight.set(idx, e.loaded);
@@ -748,10 +748,10 @@ export class UploadManager extends EventTarget {
 
   /**
    * Direct mode: presign → PUT bytes to the bucket → read ETag → commit. The bucket checks the signed
-   * length and SHA-256. CORS-blocked first PUT or an unreadable ETag → relay (this chunk included).
+   * length and Content-MD5. CORS-blocked first PUT or an unreadable ETag → relay (this chunk included).
    */
   async sendDirect(job) {
-    const { task: t, idx, hash, sha256, buffer, gen, len } = job;
+    const { task: t, idx, hash, md5, buffer, gen, len } = job;
     const id = encodeURIComponent(t.uploadId);
     this.inflightCount++;
     t.inflight.set(idx, 0);
@@ -760,7 +760,7 @@ export class UploadManager extends EventTarget {
     try {
       let presigned;
       try {
-        presigned = await post(`/api/uploads/${id}/chunks/${idx}/presign`, { blake3: hash, sha256 });
+        presigned = await post(`/api/uploads/${id}/chunks/${idx}/presign`, { blake3: hash, md5 });
       } catch (err) {
         if (t.gen !== gen) next = () => this.releaseBuffer();
         else if (err.code === 'not_direct') {
@@ -824,7 +824,7 @@ export class UploadManager extends EventTarget {
       }
       const code = bucketErrorCode(put.text);
       if (put.status === 400) {
-        // BadDigest & co: the bytes did not match the signed SHA-256 → re-read, re-hash, resend.
+        // BadDigest & co: the bytes did not match the signed Content-MD5 → re-read, re-hash, resend.
         next = () => this.chunkFailed(job, new ApiError(422, 'chunk_hash_mismatch', code || 'The bucket rejected the chunk.'));
       } else if (put.status === 403) {
         // Expired (or otherwise refused) signature: presign again after a short backoff.

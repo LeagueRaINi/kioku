@@ -49,8 +49,8 @@ pub trait Backend: Send + Sync + 'static {
     /// `size` and must not truncate the object to it.
     async fn begin_upload(&self, id: &str, size: u64) -> AppResult<Option<String>>;
     /// Store one chunk (`offset = index * chunk_size`, `index` 0-based); returns a part id to
-    /// persist, if any. `sha256` is the chunk's digest when the caller computed it; backends with
-    /// bucket checksums make the bucket verify it.
+    /// persist, if any. `md5` is the chunk's MD5 when the caller computed it; object stores send
+    /// it as `Content-MD5` (the bucket verifies it) and return the part's ETag.
     async fn put_chunk(
         &self,
         id: &str,
@@ -58,10 +58,10 @@ pub trait Backend: Send + Sync + 'static {
         index: u32,
         offset: u64,
         data: Bytes,
-        sha256: Option<[u8; 32]>,
+        md5: Option<[u8; 16]>,
     ) -> AppResult<Option<String>>;
     /// Make the object durable and readable; idempotent. Zero-byte objects have no parts.
-    /// Returns the object's composite checksum when the backend reports it on completion.
+    /// Returns the completed object's ETag when the backend reports one.
     async fn finish_upload(&self, id: &str, session: Option<&str>, parts: Vec<FinishedPart>) -> AppResult<Option<String>>;
     /// Drop an unfinished upload; a missing upload is Ok.
     async fn abort_upload(&self, id: &str, session: Option<&str>) -> AppResult<()>;
@@ -82,7 +82,7 @@ pub trait Backend: Send + Sync + 'static {
     fn direct_origin(&self) -> Option<String> {
         None
     }
-    /// Stored objects are protected by bucket-side SHA-256 checksums.
+    /// The bucket verifies part MD5s and reports part and object ETags (`list_parts`, `object_checksum`).
     fn bucket_checksums(&self) -> bool {
         false
     }
@@ -91,14 +91,14 @@ pub trait Backend: Send + Sync + 'static {
         false
     }
     /// Presigned upload of chunk `index` (0-based) of a multipart session, bound to exactly `len`
-    /// bytes with SHA-256 `sha256`. `None` = no direct uploads.
+    /// bytes with MD5 `md5`. `None` = no direct uploads.
     async fn presign_part(
         &self,
         _id: &str,
         _session: &str,
         _index: u32,
         _len: u64,
-        _sha256: &[u8; 32],
+        _md5: &[u8; 16],
     ) -> AppResult<Option<PresignedPart>> {
         Ok(None)
     }
@@ -106,7 +106,7 @@ pub trait Backend: Send + Sync + 'static {
     async fn list_parts(&self, _id: &str, _session: &str) -> AppResult<Vec<PartInfo>> {
         Err(backend_message("this storage backend has no multipart sessions"))
     }
-    /// Size and checksum of a finished object as the backend reports them.
+    /// Size and ETag of a finished object as the backend reports them.
     async fn object_checksum(&self, _id: &str) -> AppResult<ObjectChecksum> {
         Err(backend_message("this storage backend reports no object checksums"))
     }
@@ -136,9 +136,8 @@ pub struct PartInfo {
     /// 0-based chunk index (= part number - 1).
     pub index: u32,
     pub size: u64,
-    /// As reported (usually quoted).
+    /// As reported (quoted): `"<hex md5>"` on R2 and plain S3.
     pub etag: String,
-    pub sha256: Option<[u8; 32]>,
 }
 
 /// What `finish_upload` needs per part (all chunks, index order).
@@ -146,15 +145,15 @@ pub struct PartInfo {
 pub struct FinishedPart {
     /// Part id returned by `put_chunk`, or the ETag the bucket returned to a direct upload.
     pub part_id: Option<String>,
-    pub sha256: Option<[u8; 32]>,
 }
 
-/// A finished object as reported by the bucket.
+/// A finished object as reported by the bucket (`HeadObject`).
 #[derive(Clone, Debug)]
 pub struct ObjectChecksum {
     pub size: u64,
-    /// `"<base64>-<parts>"` for multipart objects, plain base64 (full-object SHA-256) for single PUTs.
-    pub composite_sha256: Option<String>,
+    /// As reported (quoted): `"<hex md5 of the raw part md5s>-<parts>"` for multipart objects,
+    /// `"<hex md5>"` for single PUTs; empty when the bucket sent none.
+    pub etag: String,
 }
 
 /// Result of a CORS preflight check: `status` is `ok`, `missing`, `not_applicable` or `unknown`.
@@ -383,18 +382,18 @@ impl Storage {
         index: u32,
         offset: u64,
         data: bytes::Bytes,
-        sha256: Option<[u8; 32]>,
+        md5: Option<[u8; 16]>,
     ) -> AppResult<Option<String>> {
         check_id(id)?;
         self.get(backend)?
-            .put_chunk(id, session, index, offset, data, sha256)
+            .put_chunk(id, session, index, offset, data, md5)
             .await
             .map_err(|e| outward(backend, e))
     }
 
-    /// Finalize. `parts[i]` = part id and SHA-256 of chunk i (all chunks, index order). Afterwards
-    /// the object is durable and readable through `read`. Must work for zero-byte objects (no parts).
-    /// Returns the composite checksum if the bucket reported one (else ask `object_checksum`).
+    /// Finalize. `parts[i]` = part id of chunk i (all chunks, index order). Afterwards the object
+    /// is durable and readable through `read`. Must work for zero-byte objects (no parts).
+    /// Returns the completed object's ETag if the bucket returned one (else ask `object_checksum`).
     pub async fn finish_upload(
         &self,
         backend: &str,
@@ -448,7 +447,7 @@ impl Storage {
         self.read_registry().direct_origins.clone()
     }
 
-    /// True for backends whose stored objects are protected by bucket-side SHA-256 checksums (r2/s3): Transfer skips the automatic read-back for them.
+    /// True for backends that verify part MD5s and report part/object ETags (r2/s3): Transfer checks those instead of the automatic read-back.
     pub fn bucket_checksums(&self, backend: &str) -> bool {
         self.get(backend).is_ok_and(|instance| instance.bucket_checksums())
     }
@@ -458,7 +457,7 @@ impl Storage {
         self.get(backend).is_ok_and(|instance| instance.direct_uploads())
     }
 
-    /// Presigned UploadPart for one chunk: signs `Content-Length = len` and `x-amz-checksum-sha256 = base64(sha256)`
+    /// Presigned UploadPart for one chunk: signs `Content-Length = len` and `Content-MD5 = base64(md5)`
     /// so the bucket only accepts exactly that many bytes with exactly that digest. Ok(None) when the backend has no direct uploads (local, or `direct_uploads` off).
     pub async fn presign_part(
         &self,
@@ -467,11 +466,11 @@ impl Storage {
         session: &str,
         index: u32,
         len: u64,
-        sha256: &[u8; 32],
+        md5: &[u8; 16],
     ) -> AppResult<Option<PresignedPart>> {
         check_id(id)?;
         self.get(backend)?
-            .presign_part(id, session, index, len, sha256)
+            .presign_part(id, session, index, len, md5)
             .await
             .map_err(|e| outward(backend, e))
     }
@@ -483,7 +482,7 @@ impl Storage {
         self.get(backend)?.list_parts(id, session).await.map_err(|e| outward(backend, e))
     }
 
-    /// Size and checksum of a finished object as reported by the bucket (`HeadObject`, checksum mode enabled);
+    /// Size and ETag of a finished object as reported by the bucket (`HeadObject`);
     /// a missing object is `AppError::not_found`.
     pub async fn object_checksum(&self, backend: &str, id: &str) -> AppResult<ObjectChecksum> {
         check_id(id)?;

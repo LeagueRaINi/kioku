@@ -1,17 +1,17 @@
 //! Generic connection test, written once against [`Backend`]: upload a small object through the
-//! same calls real uploads use, check the bucket's part listing and checksums (backends with
-//! bucket checksums), read it back (whole and ranged), compare, delete; then the CORS preflight
-//! for direct browser uploads.
+//! same calls real uploads use, check the bucket's part listing and ETags (backends with bucket
+//! checksums), read it back (whole and ranged), compare, delete; then the CORS preflight for
+//! direct browser uploads.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use futures_util::TryStreamExt;
+use md5::{Digest, Md5};
 use serde::Serialize;
-use sha2::{Digest, Sha256};
 
-use super::{Backend, ByteStream, CorsCheck, FinishedPart, wire};
+use super::{Backend, ByteStream, CorsCheck, FinishedPart, PartInfo, wire};
 use crate::error::AppResult;
 
 const PROBE_SIZE: usize = 4096;
@@ -19,6 +19,7 @@ const PROBE_SIZE: usize = 4096;
 const PROBE_TIMEOUT: Duration = Duration::from_secs(20);
 const CLEANUP_TIMEOUT: Duration = Duration::from_secs(5);
 const CORS_TIMEOUT: Duration = Duration::from_secs(10);
+const NO_MD5_ETAGS: &str = "this provider does not expose MD5 ETags; uploads are verified by reading them back once";
 
 #[derive(Debug, Serialize)]
 pub(super) struct TestResult {
@@ -29,8 +30,8 @@ pub(super) struct TestResult {
     /// `ok`, `missing`, `not_applicable` or `unknown`.
     cors: &'static str,
     cors_detail: Option<String>,
-    /// Not a failure: the backend works, but something degrades (e.g. no bucket checksums, so
-    /// uploads fall back to a read-back after completing).
+    /// Not a failure: the backend works, but something degrades (e.g. no MD5 ETags, so uploads
+    /// fall back to a read-back after completing).
     warning: Option<String>,
 }
 
@@ -47,7 +48,7 @@ pub(super) async fn run(backend: Arc<dyn Backend>, origin: &str) -> TestResult {
     let deadline = tokio::time::Instant::now() + PROBE_TIMEOUT;
     let id = crate::util::new_id();
     let data = Bytes::from(probe_data(&id));
-    let sha256: [u8; 32] = Sha256::digest(&data).into();
+    let md5: [u8; 16] = Md5::digest(&data).into();
     let checksums = backend.bucket_checksums();
     let mut begun: Option<Option<String>> = None;
     let mut warning: Option<String> = None;
@@ -58,32 +59,32 @@ pub(super) async fn run(backend: Arc<dyn Backend>, origin: &str) -> TestResult {
         let part_id = step(
             "put_chunk",
             deadline,
-            backend.put_chunk(&id, session.as_deref(), 0, 0, data.clone(), Some(sha256)),
+            backend.put_chunk(&id, session.as_deref(), 0, 0, data.clone(), Some(md5)),
         )
         .await?;
+        let mut part_md5_etags = false;
         if checksums && let Some(session) = session.as_deref() {
             let parts = step("list_parts", deadline, backend.list_parts(&id, session)).await?;
-            check_listing(&parts, part_id.as_deref(), data.len() as u64, &sha256).map_err(|error| ("list_parts", error))?;
+            part_md5_etags =
+                check_listing(&parts, part_id.as_deref(), data.len() as u64, &md5).map_err(|error| ("list_parts", error))?;
+            if !part_md5_etags {
+                warning = Some(NO_MD5_ETAGS.to_owned());
+            }
         }
-        let finished = FinishedPart { part_id, sha256: Some(sha256) };
-        let reported = step("finish_upload", deadline, backend.finish_upload(&id, session.as_deref(), vec![finished])).await?;
+        let reported = step("finish_upload", deadline, backend.finish_upload(&id, session.as_deref(), vec![FinishedPart { part_id }])).await?;
         if checksums {
             let object = step("object_checksum", deadline, backend.object_checksum(&id)).await?;
             if object.size != data.len() as u64 {
                 return Err(("object_checksum", format!("the bucket reports {} bytes, {} were written", object.size, data.len())));
             }
-            match reported.or(object.composite_sha256) {
-                // Real uploads then fall back to reading the object back once: slower, still verified.
-                None => {
-                    warning = Some(
-                        "the bucket reports no SHA-256 checksum, so each upload is verified by reading it back once from the bucket"
-                            .to_owned(),
-                    );
-                }
-                Some(checksum) if !single_part_checksum_matches(&checksum, &sha256) => {
-                    return Err(("object_checksum", format!("the bucket reports SHA-256 {checksum}, which does not match the uploaded part")));
-                }
-                Some(_) => {}
+            let etag = if object.etag.is_empty() { reported.unwrap_or_default() } else { object.etag };
+            let part_digest: [u8; 16] = Md5::digest(md5).into();
+            let expected = format!("{}-1", hex::encode(part_digest));
+            if part_md5_etags && !etag.trim().trim_matches('"').eq_ignore_ascii_case(&expected) {
+                warning = Some(format!(
+                    "the bucket reports the object ETag {etag} instead of the expected multipart MD5 \"{expected}\"; \
+                     uploads are verified by reading them back once"
+                ));
             }
         }
 
@@ -119,8 +120,9 @@ pub(super) async fn run(backend: Arc<dyn Backend>, origin: &str) -> TestResult {
     result
 }
 
-/// The listing of a one-part session holds exactly that part, as uploaded.
-fn check_listing(parts: &[super::PartInfo], part_id: Option<&str>, size: u64, sha256: &[u8; 32]) -> Result<(), String> {
+/// The listing of a one-part session holds exactly that part, as uploaded. Returns whether its
+/// ETag is MD5-shaped (then it must be the part's MD5).
+fn check_listing(parts: &[PartInfo], part_id: Option<&str>, size: u64, md5: &[u8; 16]) -> Result<bool, String> {
     let [part] = parts else {
         return Err(format!("the bucket lists {} parts for a session with 1 uploaded part", parts.len()));
     };
@@ -130,20 +132,12 @@ fn check_listing(parts: &[super::PartInfo], part_id: Option<&str>, size: u64, sh
     if part_id.is_some_and(|id| id.trim_matches('"') != part.etag.trim_matches('"')) {
         return Err(format!("the bucket lists ETag {}, the upload returned {}", part.etag, part_id.unwrap_or_default()));
     }
-    if part.sha256.is_some_and(|listed| listed != *sha256) {
-        return Err("the bucket lists a different SHA-256 for the part".to_owned());
-    }
-    Ok(())
-}
-
-/// One-part object: composite `base64(sha256(part digest))-1`, or the full-object digest itself.
-fn single_part_checksum_matches(checksum: &str, part_sha256: &[u8; 32]) -> bool {
-    match checksum.split_once('-') {
-        Some((digest, count)) => {
-            let composite: [u8; 32] = Sha256::digest(part_sha256).into();
-            count == "1" && wire::base64_digest(digest) == Some(composite)
+    match wire::md5_etag(&part.etag) {
+        Some(listed) if listed != hex::encode(md5) => {
+            Err(format!("the bucket lists ETag {} for a part whose MD5 is {}", part.etag, hex::encode(md5)))
         }
-        None => wire::base64_digest(checksum) == Some(*part_sha256),
+        Some(_) => Ok(true),
+        None => Ok(false),
     }
 }
 

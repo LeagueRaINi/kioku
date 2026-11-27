@@ -6,13 +6,14 @@ use serde_json::{Value, json};
 
 use super::{CorsCheck, wire};
 
-/// Headers the rule allows: what direct part uploads send plus what SDK-style clients add.
-const RULE_HEADERS: &[&str] = &["content-type", "x-amz-checksum-sha256", "x-amz-sdk-checksum-algorithm", "x-amz-content-sha256"];
+/// Headers the rule allows: what a direct part upload sends (`Content-MD5`, and `Content-Type`
+/// when a browser adds one).
+const RULE_HEADERS: &[&str] = &["content-type", "content-md5"];
 const RULE_METHODS: &[&str] = &["PUT", "GET", "HEAD"];
 const RULE_MAX_AGE: u32 = 3600;
 
 /// Request headers of a direct part upload, as a browser announces them in the preflight.
-pub(super) const PREFLIGHT_HEADERS: &[&str] = &["content-type", "x-amz-checksum-sha256"];
+pub(super) const PREFLIGHT_HEADERS: &[&str] = &["content-type", "content-md5"];
 
 /// One `CORSRule`; unknown elements of existing rules are not modelled, so every field S3 defines is kept.
 #[derive(Clone, Debug, Default)]

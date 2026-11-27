@@ -18,7 +18,7 @@ use sha2::{Digest, Sha256};
 use tokio::sync::OwnedSemaphorePermit;
 use tokio::time::Instant;
 
-use super::direct::sha256_of;
+use super::direct::md5_of;
 use super::{
     CHUNK_IDLE_TIMEOUT, MAX_CHUNKS, acquire_budget, blake3_rayon, choose_chunk_size, complete_inner, discard_stored,
     drop_upload_row, ensure_folders, lock, quota_exceeded,
@@ -330,7 +330,7 @@ async fn abandon(state: &AppState, backend: &str, id: &str, session: Option<&str
 }
 
 struct Upload<'a> {
-    /// The backend checks part SHA-256s, so every part carries one.
+    /// The backend checks part MD5s, so every part carries one.
     bucket: bool,
     state: &'a AppState,
     owner_id: &'a str,
@@ -366,15 +366,15 @@ impl Upload<'_> {
                 }
                 let data = std::mem::take(&mut buf).freeze();
                 let bucket = self.bucket;
-                let (data, hash, part_sha256, hasher) = tokio::task::spawn_blocking(move || {
+                let (data, hash, part_md5, hasher) = tokio::task::spawn_blocking(move || {
                     let hash = blake3_rayon(&data);
                     whole.update(&data);
-                    let part_sha256 = bucket.then(|| sha256_of(&data));
-                    (data, hash, part_sha256, whole)
+                    let part_md5 = bucket.then(|| md5_of(&data));
+                    (data, hash, part_md5, whole)
                 })
                 .await?;
                 whole = hasher;
-                self.store_chunk(index, total, data, &hash, part_sha256, new_total).await?;
+                self.store_chunk(index, total, data, &hash, part_md5, new_total).await?;
                 drop(memory.take());
                 root.update(hash.as_bytes());
                 total = new_total;
@@ -401,7 +401,7 @@ impl Upload<'_> {
         offset: u64,
         data: Bytes,
         hash: &blake3::Hash,
-        sha256: Option<[u8; 32]>,
+        md5: Option<[u8; 16]>,
         new_total: u64,
     ) -> AppResult<()> {
         let state = self.state;
@@ -428,16 +428,16 @@ impl Upload<'_> {
             .await?;
         tx.commit().await?;
 
-        let part_id = state.storage.put_chunk(self.backend, self.id, self.session, index, offset, data, sha256).await?;
+        let part_id = state.storage.put_chunk(self.backend, self.id, self.session, index, offset, data, md5).await?;
         sqlx::query(
-            "INSERT INTO upload_chunks (upload_id, idx, hash, sha256, part_id) VALUES (?, ?, ?, ?, ?) \
-             ON CONFLICT (upload_id, idx) DO UPDATE SET hash = excluded.hash, sha256 = excluded.sha256, \
+            "INSERT INTO upload_chunks (upload_id, idx, hash, md5, part_id) VALUES (?, ?, ?, ?, ?) \
+             ON CONFLICT (upload_id, idx) DO UPDATE SET hash = excluded.hash, md5 = excluded.md5, \
              part_id = excluded.part_id",
         )
         .bind(self.id)
         .bind(i64::from(index))
         .bind(hash.to_hex().to_string())
-        .bind(sha256.map(hex::encode))
+        .bind(md5.map(hex::encode))
         .bind(part_id.as_deref())
         .execute(&state.db)
         .await?;

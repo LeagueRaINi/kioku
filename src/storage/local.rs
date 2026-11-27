@@ -107,7 +107,7 @@ impl Backend for LocalStore {
         _index: u32,
         offset: u64,
         data: Bytes,
-        _sha256: Option<[u8; 32]>,
+        _md5: Option<[u8; 16]>,
     ) -> AppResult<Option<String>> {
         let path = self.part_path(id);
         let cache = Arc::clone(&self.open_parts);

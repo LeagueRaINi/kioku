@@ -221,7 +221,7 @@ struct UploadView {
     received: Vec<i64>,
     /// Chunks can be presigned and sent straight to the bucket.
     direct: bool,
-    /// The backend verifies stored parts with SHA-256 checksums (whole-file SHA-256 required at completion).
+    /// Object store that verifies parts by MD5 (whole-file SHA-256 required at completion).
     bucket_checksums: bool,
     created_at: i64,
     updated_at: i64,
@@ -369,11 +369,11 @@ async fn load_upload(db: &sqlx::SqlitePool, id: &str, owner_id: &str) -> AppResu
         .ok_or_else(|| AppError::not_found("Upload not found"))
 }
 
-/// Received chunk indices. A presigned chunk (`sha256` recorded, no part id yet) only counts once
+/// Received chunk indices. A presigned chunk (`md5` recorded, no part id yet) only counts once
 /// committed; relayed chunks on the local backend have neither.
 async fn received_chunks(db: &sqlx::SqlitePool, id: &str) -> AppResult<Vec<i64>> {
     Ok(sqlx::query_scalar::<_, i64>(
-        "SELECT idx FROM upload_chunks WHERE upload_id = ? AND (part_id IS NOT NULL OR sha256 IS NULL) ORDER BY idx",
+        "SELECT idx FROM upload_chunks WHERE upload_id = ? AND (part_id IS NOT NULL OR md5 IS NULL) ORDER BY idx",
     )
     .bind(id)
     .fetch_all(db)
@@ -387,7 +387,7 @@ async fn list_uploads(State(state): State<AppState>, user: AuthUser) -> AppResul
         .await?;
     let chunks = sqlx::query_as::<_, (String, i64)>(
         "SELECT c.upload_id, c.idx FROM upload_chunks c JOIN uploads u ON u.id = c.upload_id \
-         WHERE u.owner_id = ? AND (c.part_id IS NOT NULL OR c.sha256 IS NULL) ORDER BY c.upload_id, c.idx",
+         WHERE u.owner_id = ? AND (c.part_id IS NOT NULL OR c.md5 IS NULL) ORDER BY c.upload_id, c.idx",
     )
     .bind(&user.id)
     .fetch_all(&state.db)
@@ -742,22 +742,22 @@ async fn put_chunk(
         }
     }
     let expected = usize::try_from(expected).map_err(AppError::internal)?;
-    // Object stores verify every part against its SHA-256, so the relay computes it.
+    // Object stores check every part against its MD5, so the relay computes it.
     let bucket = state.storage.bucket_checksums(&upload.backend);
-    let declared_sha256 = headers.get("x-chunk-sha256").and_then(|v| v.to_str().ok()).and_then(direct::parse_sha256);
+    let declared_md5 = headers.get("x-chunk-md5").and_then(|v| v.to_str().ok()).and_then(direct::parse_md5);
 
     // Bound the RAM held by concurrently buffered chunks.
     let _memory = acquire_budget(&state.transfer, expected).await?;
 
     let data = read_chunk_body(body, expected).await?;
-    let (data, actual, sha256) = tokio::task::spawn_blocking(move || {
+    let (data, actual, md5) = tokio::task::spawn_blocking(move || {
         let hash = blake3_rayon(&data);
-        let sha256 = bucket.then(|| direct::sha256_of(&data));
-        (data, hash, sha256)
+        let md5 = bucket.then(|| direct::md5_of(&data));
+        (data, hash, md5)
     })
     .await?;
-    let sha_mismatch = matches!((declared_sha256, sha256), (Some(declared), Some(actual)) if declared != actual);
-    if actual != expected_hash || sha_mismatch {
+    let md5_mismatch = matches!((declared_md5, md5), (Some(declared), Some(computed)) if declared != computed);
+    if actual != expected_hash || md5_mismatch {
         return Err(AppError::new(
             StatusCode::UNPROCESSABLE_ENTITY,
             "chunk_hash_mismatch",
@@ -771,18 +771,18 @@ async fn put_chunk(
     let offset = u64::from(index) * upload.chunk_size.unsigned_abs();
     let part_id = state
         .storage
-        .put_chunk(&upload.backend, &upload.id, upload.backend_upload_id.as_deref(), index, offset, data, sha256)
+        .put_chunk(&upload.backend, &upload.id, upload.backend_upload_id.as_deref(), index, offset, data, md5)
         .await?;
     let mut tx = state.db.begin_with("BEGIN IMMEDIATE").await?;
     sqlx::query(
-        "INSERT INTO upload_chunks (upload_id, idx, hash, sha256, part_id) VALUES (?, ?, ?, ?, ?) \
-         ON CONFLICT (upload_id, idx) DO UPDATE SET hash = excluded.hash, sha256 = excluded.sha256, \
+        "INSERT INTO upload_chunks (upload_id, idx, hash, md5, part_id) VALUES (?, ?, ?, ?, ?) \
+         ON CONFLICT (upload_id, idx) DO UPDATE SET hash = excluded.hash, md5 = excluded.md5, \
          part_id = excluded.part_id",
     )
     .bind(&upload.id)
     .bind(i64::from(index))
     .bind(actual.to_hex().to_string())
-    .bind(sha256.map(hex::encode))
+    .bind(md5.map(hex::encode))
     .bind(part_id.as_deref())
     .execute(&mut *tx)
     .await?;
@@ -865,8 +865,8 @@ async fn complete_inner(
         return Err(AppError::bad_request("missing_sha256", "The whole-file sha256 is required for this storage"));
     }
     let chunks = sqlx::query_as::<_, direct::ChunkRow>(
-        "SELECT idx, hash, sha256, part_id FROM upload_chunks \
-         WHERE upload_id = ? AND (part_id IS NOT NULL OR sha256 IS NULL) ORDER BY idx",
+        "SELECT idx, hash, md5, part_id FROM upload_chunks \
+         WHERE upload_id = ? AND (part_id IS NOT NULL OR md5 IS NULL) ORDER BY idx",
     )
     .bind(&upload.id)
     .fetch_all(&state.db)
@@ -893,12 +893,12 @@ async fn complete_inner(
     let sha256_hex = sha256.map(hex::encode);
 
     let completion = if bucket {
-        match direct::finish_object_store(state, &upload, &chunks, sha256.as_ref()).await? {
+        match direct::finish_object_store(state, &upload, &chunks).await? {
             direct::BucketVerdict::Verified => Completion::BucketVerified,
             direct::BucketVerdict::ReadBack => Completion::ReadBack,
         }
     } else {
-        let parts = chunks.iter().map(|c| FinishedPart { part_id: c.part_id.clone(), sha256: None }).collect();
+        let parts = chunks.iter().map(|c| FinishedPart { part_id: c.part_id.clone() }).collect();
         state
             .storage
             .finish_upload(&upload.backend, &upload.id, upload.backend_upload_id.as_deref(), parts)

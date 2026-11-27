@@ -1,10 +1,10 @@
 //! Cloudflare R2 and S3-compatible backends (one implementation, two kinds). Uploads use the
 //! low-level multipart API with explicit part indices, so parts may arrive out of order,
 //! concurrently, and across restarts (the caller persists the multipart id and every part's ETag).
-//! Every client is built with SHA-256 checksums: multipart uploads are created with the checksum
-//! algorithm, every part carries `x-amz-checksum-sha256`, and the bucket verifies it on arrival.
-//! Calls object_store does not offer (presigned parts, ListParts with checksums, HeadObject in
-//! checksum mode, bucket CORS) are signed with rusty-s3 and sent through object_store's HTTP client.
+//! Part integrity uses MD5 (R2 rejects `x-amz-checksum-sha256` on UploadPart): every part is sent
+//! with a signed `Content-MD5` the bucket verifies (400 BadDigest), and part/object ETags are the
+//! MD5-based values callers compare. Calls object_store does not offer (presigned and MD5-signed
+//! parts, ListParts, bucket CORS) are signed with rusty-s3 and sent through object_store's HTTP client.
 
 use std::ops::Range;
 use std::str::FromStr;
@@ -15,7 +15,7 @@ use anyhow::Context;
 use axum::http::{HeaderMap, Method, Request, StatusCode};
 use bytes::Bytes;
 use futures_util::{StreamExt, TryStreamExt};
-use object_store::aws::{AmazonS3, AmazonS3Builder, Checksum};
+use object_store::aws::{AmazonS3, AmazonS3Builder};
 use object_store::client::{HttpClient, HttpConnector, HttpRequestBody, ReqwestConnector};
 use object_store::multipart::{MultipartStore, PartId};
 use object_store::path::Path;
@@ -23,7 +23,7 @@ use object_store::{ClientOptions, GetOptions, ObjectStore, PutOptions, PutPayloa
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 use rusty_s3::{Bucket, Credentials, S3Action, UrlStyle};
 use serde_json::{Map, Value};
-use sha2::{Digest, Sha256};
+use md5::{Digest, Md5};
 
 use super::kind::{self, Field, FieldKind, Kind};
 use super::{
@@ -34,9 +34,9 @@ use crate::error::{AppError, AppResult};
 
 /// Lifetime of presigned part upload URLs.
 const PART_URL_SECONDS: u64 = 3600;
-/// Lifetime of the presigned URLs the server itself sends right away (ListParts, HeadObject, CORS).
+/// Lifetime of the presigned URLs the server itself sends right away (UploadPart relay, ListParts, CORS).
 const SIGNED_REQUEST_TTL: Duration = Duration::from_secs(300);
-const CHECKSUM_HEADER: &str = "x-amz-checksum-sha256";
+const CONTENT_MD5: &str = "content-md5";
 
 /// Default and bounds of `direct_link_ttl` (seconds).
 const DIRECT_TTL_DEFAULT: u64 = 300;
@@ -387,8 +387,8 @@ impl S3Store {
         Path::from(format!("{}{id}", self.prefix))
     }
 
-    /// Presigned UploadPart URL binding `Content-Length` and the part's SHA-256.
-    fn part_url(&self, key: &str, session: &str, index: u32, len: u64, checksum: &str) -> AppResult<String> {
+    /// Presigned UploadPart URL binding `Content-Length = len` and `Content-MD5 = content_md5` (base64).
+    fn part_url(&self, key: &str, session: &str, index: u32, len: u64, content_md5: &str, ttl: Duration) -> AppResult<String> {
         let part_number = index
             .checked_add(1)
             .and_then(|number| u16::try_from(number).ok())
@@ -396,17 +396,16 @@ impl S3Store {
         let mut action = self.signer.bucket.upload_part(Some(&self.signer.credentials), key, part_number, session);
         let headers = action.headers_mut();
         headers.insert("content-length", len.to_string());
-        headers.insert(CHECKSUM_HEADER, checksum.to_owned());
-        Ok(action.sign(Duration::from_secs(PART_URL_SECONDS)).to_string())
+        headers.insert(CONTENT_MD5, content_md5.to_owned());
+        Ok(action.sign(ttl).to_string())
     }
 
     /// Sends a request whose URL is already signed; `headers` must include every signed header.
-    async fn send(&self, method: Method, url: &str, headers: &[(&str, &str)], body: Option<String>) -> AppResult<Reply> {
+    async fn send(&self, method: Method, url: &str, headers: &[(&str, &str)], body: HttpRequestBody) -> AppResult<Reply> {
         let mut request = Request::builder().method(method).uri(url);
         for (name, value) in headers {
             request = request.header(*name, *value);
         }
-        let body = body.map(HttpRequestBody::from).unwrap_or_else(HttpRequestBody::empty);
         let request = request.body(body).map_err(backend_error)?;
         let (parts, body) = self.http.execute(request).await.map_err(backend_error)?.into_parts();
         let body = body.bytes().await.map_err(backend_error)?;
@@ -420,7 +419,7 @@ impl S3Store {
             action.query_mut().insert("cors", "");
             action.sign(SIGNED_REQUEST_TTL).to_string()
         };
-        let reply = self.send(Method::GET, &get_url, &[], None).await?;
+        let reply = self.send(Method::GET, &get_url, &[], HttpRequestBody::empty()).await?;
         let mut rules = if reply.status.is_success() {
             cors::parse_configuration(&reply.body)
         } else if reply.status == StatusCode::NOT_FOUND && wire::text(&reply.body, "Code").as_deref() != Some("NoSuchBucket") {
@@ -434,22 +433,16 @@ impl S3Store {
         }
         rules.push(rule);
         let body = cors::configuration_xml(&rules);
-        let digest: [u8; 32] = Sha256::digest(body.as_bytes()).into();
-        let checksum = wire::base64_encode(&digest);
+        let digest: [u8; 16] = Md5::digest(body.as_bytes()).into();
+        let content_md5 = wire::base64_encode(&digest);
         let put_url = {
             let mut action = self.signer.bucket.put_object(Some(&self.signer.credentials), "");
             action.query_mut().insert("cors", "");
-            let headers = action.headers_mut();
-            headers.insert(CHECKSUM_HEADER, checksum.clone());
-            headers.insert("x-amz-sdk-checksum-algorithm", "SHA256");
+            action.headers_mut().insert(CONTENT_MD5, content_md5.clone());
             action.sign(SIGNED_REQUEST_TTL).to_string()
         };
-        let headers = [
-            (CHECKSUM_HEADER, checksum.as_str()),
-            ("x-amz-sdk-checksum-algorithm", "SHA256"),
-            ("content-type", "application/xml"),
-        ];
-        let reply = self.send(Method::PUT, &put_url, &headers, Some(body)).await?;
+        let headers = [(CONTENT_MD5, content_md5.as_str()), ("content-type", "application/xml")];
+        let reply = self.send(Method::PUT, &put_url, &headers, HttpRequestBody::from(body)).await?;
         if !reply.status.is_success() {
             return Err(reply.failure("PutBucketCors"));
         }
@@ -502,37 +495,12 @@ fn client(params: &S3Params<'_>, endpoint: &str, options: ClientOptions, retry: 
         .with_secret_access_key(params.secret_access_key)
         .with_region(params.region)
         .with_virtual_hosted_style_request(params.virtual_hosted)
-        // CreateMultipartUpload announces SHA256, every part and PutObject carry x-amz-checksum-sha256.
-        .with_checksum_algorithm(Checksum::SHA256)
         // Single-object DELETE is core S3; bulk DeleteObjects is not implemented everywhere.
         .with_disable_bulk_delete(true)
         .with_retry(retry)
         .with_client_options(options)
         .build()
         .with_context(|| format!("configuring bucket \"{}\" at {endpoint}", params.bucket))
-}
-
-/// ETag and SHA-256 (base64) of an object_store part id: with checksums enabled it is the XML
-/// `<PartMetadata><e_tag>…</e_tag><checksum_sha256>…</checksum_sha256></PartMetadata>`, else the bare ETag.
-fn part_metadata(part_id: &str) -> (String, Option<String>) {
-    if part_id.trim_start().starts_with('<') {
-        (wire::text(part_id, "e_tag").unwrap_or_default(), wire::text(part_id, "checksum_sha256"))
-    } else {
-        (part_id.to_owned(), None)
-    }
-}
-
-/// The part id `complete_multipart` expects: object_store parses this XML back into the part's
-/// ETag and ChecksumSHA256 (a bare ETag when the part has no checksum).
-fn complete_part_id(etag: &str, checksum: Option<&str>) -> String {
-    match checksum {
-        Some(checksum) => format!(
-            "<PartMetadata>{}{}</PartMetadata>",
-            wire::element("e_tag", etag),
-            wire::element("checksum_sha256", checksum)
-        ),
-        None => etag.to_owned(),
-    }
 }
 
 #[async_trait::async_trait]
@@ -547,8 +515,9 @@ impl Backend for S3Store {
         Ok(Some(upload_id))
     }
 
-    /// Relayed part: object_store sends it with `x-amz-checksum-sha256` of the bytes; when the
-    /// caller's digest is known and the bucket echoes its checksum, both must agree. Returns the ETag.
+    /// Relayed part. With the caller's MD5 the part goes out as a signed UploadPart carrying
+    /// `Content-MD5` (the bucket rejects other bytes) and an MD5-shaped ETag must equal it;
+    /// without one it goes through object_store. Returns the part's ETag.
     async fn put_chunk(
         &self,
         id: &str,
@@ -556,23 +525,38 @@ impl Backend for S3Store {
         index: u32,
         _offset: u64,
         data: Bytes,
-        sha256: Option<[u8; 32]>,
+        md5: Option<[u8; 16]>,
     ) -> AppResult<Option<String>> {
         let session = require_session(id, session)?;
-        let part_idx = usize::try_from(index).map_err(backend_error)?;
-        let part = self
-            .writer
-            .put_part(&self.path(id), &session.to_owned(), part_idx, PutPayload::from(data))
-            .await
-            .map_err(backend_error)?;
-        let (etag, reported) = part_metadata(&part.content_id);
-        if let (Some(expected), Some(reported)) = (sha256, reported.as_deref())
-            && wire::base64_digest(reported) != Some(expected)
+        let path = self.path(id);
+        let Some(md5) = md5 else {
+            let part_idx = usize::try_from(index).map_err(backend_error)?;
+            let part = self
+                .writer
+                .put_part(&path, &session.to_owned(), part_idx, PutPayload::from(data))
+                .await
+                .map_err(backend_error)?;
+            return Ok(Some(part.content_id));
+        };
+        let length = data.len().to_string();
+        let content_md5 = wire::base64_encode(&md5);
+        let url = self.part_url(path.as_ref(), session, index, data.len() as u64, &content_md5, SIGNED_REQUEST_TTL)?;
+        let headers = [("content-length", length.as_str()), (CONTENT_MD5, content_md5.as_str())];
+        let reply = self.send(Method::PUT, &url, &headers, HttpRequestBody::from(data)).await?;
+        if !reply.status.is_success() {
+            return Err(reply.failure(&format!("UploadPart {}", index + 1)));
+        }
+        let etag = reply
+            .header("etag")
+            .ok_or_else(|| backend_message(format!("UploadPart {}: answer without ETag", index + 1)))?
+            .to_owned();
+        if let Some(etag_md5) = wire::md5_etag(&etag)
+            && etag_md5 != hex::encode(md5)
         {
             return Err(backend_message(format!(
-                "bucket stored part {} of {id} with SHA-256 {reported}, expected {}",
+                "bucket stored part {} of {id} with ETag {etag}, expected MD5 {}",
                 index + 1,
-                wire::base64_encode(&expected)
+                hex::encode(md5)
             )));
         }
         Ok(Some(etag))
@@ -582,12 +566,13 @@ impl Backend for S3Store {
         let path = self.path(id);
         let Some(session) = session else {
             if parts.is_empty() {
-                // Zero-byte object: PutObject with the full-object SHA-256 of the empty input.
-                self.writer
+                // Zero-byte object: a plain PutObject; its ETag is the MD5 of the empty body.
+                let result = self
+                    .writer
                     .put_opts(&path, PutPayload::new(), PutOptions::default())
                     .await
                     .map_err(backend_error)?;
-                return Ok(None);
+                return Ok(result.e_tag);
             }
             return Err(backend_message(format!("missing multipart upload id for {id}")));
         };
@@ -595,21 +580,17 @@ impl Backend for S3Store {
             .into_iter()
             .enumerate()
             .map(|(index, part)| {
-                let part_id = part
-                    .part_id
-                    .ok_or_else(|| backend_message(format!("missing part id for chunk {index} of {id}")))?;
-                let (etag, stored_checksum) = part_metadata(&part_id);
-                let checksum = part.sha256.map(|digest| wire::base64_encode(&digest)).or(stored_checksum);
-                Ok(PartId { content_id: complete_part_id(&etag, checksum.as_deref()) })
+                part.part_id
+                    .map(|content_id| PartId { content_id })
+                    .ok_or_else(|| backend_message(format!("missing part id for chunk {index} of {id}")))
             })
             .collect::<AppResult<Vec<_>>>()?;
         match self.writer.complete_multipart(&path, &session.to_owned(), parts).await {
-            // object_store does not expose the checksum of the completion answer.
-            Ok(_) => Ok(None),
+            Ok(result) => Ok(result.e_tag),
             // A retried completion: the multipart id is consumed once the object is assembled.
             Err(err @ object_store::Error::NotFound { .. }) => {
                 match self.writer.get_opts(&path, GetOptions::new().with_head(true)).await {
-                    Ok(_) => Ok(None),
+                    Ok(head) => Ok(head.meta.e_tag),
                     Err(_) => Err(backend_error(err)),
                 }
             }
@@ -698,26 +679,26 @@ impl Backend for S3Store {
         self.direct_uploads
     }
 
-    /// Signs exactly the headers object_store sends on a relayed UploadPart (`x-amz-checksum-sha256`)
-    /// plus `Content-Length`, so presigned and relayed parts mix in one session.
+    /// Signs `Content-Length` and `Content-MD5`: the bucket accepts exactly these bytes, and the
+    /// resulting part is interchangeable with a relayed one in the same session.
     async fn presign_part(
         &self,
         id: &str,
         session: &str,
         index: u32,
         len: u64,
-        sha256: &[u8; 32],
+        md5: &[u8; 16],
     ) -> AppResult<Option<PresignedPart>> {
         if !self.direct_uploads {
             return Ok(None);
         }
-        let checksum = wire::base64_encode(sha256);
+        let content_md5 = wire::base64_encode(md5);
         let path = self.path(id);
-        let url = self.part_url(path.as_ref(), session, index, len, &checksum)?;
+        let url = self.part_url(path.as_ref(), session, index, len, &content_md5, Duration::from_secs(PART_URL_SECONDS))?;
         let lifetime = i64::try_from(PART_URL_SECONDS).unwrap_or(i64::MAX);
         Ok(Some(PresignedPart {
             url,
-            headers: vec![(CHECKSUM_HEADER.to_owned(), checksum)],
+            headers: vec![("Content-MD5".to_owned(), content_md5)],
             expires_at: crate::util::now().saturating_add(lifetime),
         }))
     }
@@ -736,7 +717,7 @@ impl Backend for S3Store {
                 }
                 action.sign(SIGNED_REQUEST_TTL).to_string()
             };
-            let reply = self.send(Method::GET, &url, &[], None).await?;
+            let reply = self.send(Method::GET, &url, &[], HttpRequestBody::empty()).await?;
             if reply.status == StatusCode::NOT_FOUND {
                 return Err(AppError::not_found("Upload session not found in the bucket"));
             }
@@ -751,12 +732,7 @@ impl Backend for S3Store {
                 let size = wire::text(block, "Size")
                     .and_then(|size| size.parse::<u64>().ok())
                     .ok_or_else(|| backend_message(format!("ListParts: part {number} without a valid Size")))?;
-                parts.push(PartInfo {
-                    index: number - 1,
-                    size,
-                    etag: wire::text(block, "ETag").unwrap_or_default(),
-                    sha256: wire::text(block, "ChecksumSHA256").and_then(|checksum| wire::base64_digest(&checksum)),
-                });
+                parts.push(PartInfo { index: number - 1, size, etag: wire::text(block, "ETag").unwrap_or_default() });
             }
             if wire::text(&reply.body, "IsTruncated").as_deref() != Some("true") {
                 break;
@@ -772,24 +748,11 @@ impl Backend for S3Store {
     }
 
     async fn object_checksum(&self, id: &str) -> AppResult<ObjectChecksum> {
-        let path = self.path(id);
-        let url = {
-            let mut action = self.signer.bucket.head_object(Some(&self.signer.credentials), path.as_ref());
-            action.headers_mut().insert("x-amz-checksum-mode", "ENABLED");
-            action.sign(SIGNED_REQUEST_TTL).to_string()
-        };
-        let reply = self.send(Method::HEAD, &url, &[("x-amz-checksum-mode", "ENABLED")], None).await?;
-        if reply.status == StatusCode::NOT_FOUND {
-            return Err(AppError::not_found("File data not found"));
+        match self.writer.get_opts(&self.path(id), GetOptions::new().with_head(true)).await {
+            Ok(head) => Ok(ObjectChecksum { size: head.meta.size, etag: head.meta.e_tag.unwrap_or_default() }),
+            Err(object_store::Error::NotFound { .. }) => Err(AppError::not_found("File data not found")),
+            Err(err) => Err(backend_error(err)),
         }
-        if !reply.status.is_success() {
-            return Err(reply.failure("HeadObject"));
-        }
-        let size = reply
-            .header("content-length")
-            .and_then(|length| length.parse::<u64>().ok())
-            .ok_or_else(|| backend_message("HeadObject: answer without Content-Length"))?;
-        Ok(ObjectChecksum { size, composite_sha256: reply.header(CHECKSUM_HEADER).map(str::to_owned) })
     }
 
     /// Preflight for a presigned part upload from `origin` (S3 answers preflights from the bucket's
@@ -798,9 +761,9 @@ impl Backend for S3Store {
         if !self.direct_uploads {
             return CorsCheck::not_applicable();
         }
-        let empty_digest: [u8; 32] = Sha256::digest(b"").into();
+        let empty_md5: [u8; 16] = Md5::digest(b"").into();
         let path = self.path("cors-check");
-        let url = match self.part_url(path.as_ref(), "cors-check", 0, 0, &wire::base64_encode(&empty_digest)) {
+        let url = match self.part_url(path.as_ref(), "cors-check", 0, 0, &wire::base64_encode(&empty_md5), SIGNED_REQUEST_TTL) {
             Ok(url) => url,
             Err(err) => return CorsCheck { status: "unknown", detail: Some(err.message) },
         };
@@ -810,7 +773,7 @@ impl Backend for S3Store {
             ("access-control-request-method", "PUT"),
             ("access-control-request-headers", requested_headers.as_str()),
         ];
-        match self.send(Method::OPTIONS, &url, &headers, None).await {
+        match self.send(Method::OPTIONS, &url, &headers, HttpRequestBody::empty()).await {
             Ok(reply) => cors::evaluate_preflight(origin, reply.status, &reply.headers, &reply.body),
             Err(err) => CorsCheck { status: "unknown", detail: Some(err.message) },
         }

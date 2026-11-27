@@ -20,35 +20,11 @@ pub(super) fn base64_encode(bytes: &[u8]) -> String {
     out
 }
 
-/// Standard base64, padding optional; `None` on any other character.
-pub(super) fn base64_decode(text: &str) -> Option<Vec<u8>> {
-    let text = text.trim().trim_end_matches('=');
-    let mut out = Vec::with_capacity(text.len() * 3 / 4);
-    let mut acc: u32 = 0;
-    let mut bits = 0u32;
-    for c in text.bytes() {
-        let value = match c {
-            b'A'..=b'Z' => c - b'A',
-            b'a'..=b'z' => c - b'a' + 26,
-            b'0'..=b'9' => c - b'0' + 52,
-            b'+' => 62,
-            b'/' => 63,
-            _ => return None,
-        };
-        acc = (acc << 6) | u32::from(value);
-        bits += 6;
-        if bits >= 8 {
-            bits -= 8;
-            out.push(((acc >> bits) & 0xff) as u8);
-            acc &= (1 << bits) - 1;
-        }
-    }
-    Some(out)
-}
-
-/// A base64 value that decodes to exactly 32 bytes (a SHA-256 digest).
-pub(super) fn base64_digest(text: &str) -> Option<[u8; 32]> {
-    base64_decode(text)?.try_into().ok()
+/// Lowercase hex MD5 of an MD5-shaped ETag (`"<32 hex>"`, quotes optional); `None` for other
+/// shapes (multipart `…-N` ETags, providers whose ETags are not MD5s).
+pub(super) fn md5_etag(etag: &str) -> Option<String> {
+    let hex = etag.trim().trim_matches('"');
+    (hex.len() == 32 && hex.bytes().all(|b| b.is_ascii_hexdigit())).then(|| hex.to_ascii_lowercase())
 }
 
 /// Raw inner content of every `<tag>…</tag>` element, in document order (S3 elements carry no
