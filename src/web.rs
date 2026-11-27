@@ -14,12 +14,12 @@ use crate::error::{AppError, AppResult};
 use crate::state::AppState;
 
 /// CSP for the SPA document and its assets; `{media}` is replaced by the extra origins allowed for
-/// images/media (direct bucket downloads).
+/// images/media (direct bucket downloads) and connections (direct bucket uploads).
 const APP_CSP: &str = "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'; \
-img-src 'self' data: blob:{media}; media-src 'self' blob:{media}; style-src 'self' 'unsafe-inline'; manifest-src 'self'; \
-frame-ancestors 'none'";
+connect-src 'self'{media}; img-src 'self' data: blob:{media}; media-src 'self' blob:{media}; \
+style-src 'self' 'unsafe-inline'; manifest-src 'self'; frame-ancestors 'none'";
 
-/// The app CSP including `state.storage.direct_origins()` in `img-src` and `media-src`.
+/// The app CSP including `state.storage.direct_origins()` in `connect-src`, `img-src` and `media-src`.
 fn app_csp(state: &AppState) -> String {
     let extra: String = state
         .storage

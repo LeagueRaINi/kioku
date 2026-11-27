@@ -1,4 +1,5 @@
-// Pool of BLAKE3 hashing module workers (2–4, from hardwareConcurrency).
+// Pool of hashing module workers (2–4, from hardwareConcurrency) + a single low-priority worker for
+// whole-file SHA-256.
 
 export class HashError extends Error {
   constructor(message, name) {
@@ -23,7 +24,7 @@ export class HashPool {
       slot.task = null;
       if (task && e.data.id === task.id) {
         if (e.data.error) task.reject(new HashError(e.data.error, e.data.name));
-        else task.resolve({ hash: e.data.hash, buffer: e.data.buffer });
+        else task.resolve({ hash: e.data.hash, sha256: e.data.sha256 ?? null, buffer: e.data.buffer });
       }
       this.dispatch();
     });
@@ -59,14 +60,79 @@ export class HashPool {
     });
   }
 
-  /** Read + hash a Blob slice in a worker → {hash, buffer} (buffer = the chunk bytes). */
+  /** Read + hash a Blob slice in a worker → {hash: BLAKE3 hex, sha256: hex, buffer} (buffer = the chunk bytes). */
   hashBlob(blob) {
     return this.run({ blob });
   }
 
-  /** Hash raw bytes (ownership of the ArrayBuffer is transferred) → {hash, buffer}. */
+  /** BLAKE3 of raw bytes (ownership of the ArrayBuffer is transferred) → {hash, buffer}. */
   hashBytes(bytes) {
     return this.run({ bytes });
+  }
+}
+
+/**
+ * Whole-file SHA-256 (sha256sum-compatible), one file at a time in a dedicated worker so it runs
+ * beside the chunk uploads without competing with them. `compute(file)` → {promise, cancel()}.
+ */
+export class FileSha256 {
+  constructor() {
+    this.worker = null;
+    this.queue = [];
+    this.current = null;
+    this.seq = 0;
+  }
+
+  spawn() {
+    const worker = new Worker(new URL('./sha256-worker.js', import.meta.url), { type: 'module', name: 'kioku-sha256' });
+    worker.addEventListener('message', (e) => {
+      const job = this.current;
+      if (!job || e.data.id !== job.id) return;
+      this.current = null;
+      if (e.data.error) job.reject(new HashError(e.data.error, e.data.name));
+      else if (e.data.canceled) job.reject(new HashError('Checksum canceled', 'AbortError'));
+      else job.resolve(e.data.sha256);
+      this.next();
+    });
+    worker.addEventListener('error', (e) => {
+      e.preventDefault();
+      worker.terminate();
+      this.worker = null;
+      const failed = [this.current, ...this.queue].filter(Boolean);
+      this.current = null;
+      this.queue = [];
+      for (const job of failed) job.reject(new HashError(`Checksum worker failed: ${e.message || 'could not start'}`));
+    });
+    this.worker = worker;
+    return worker;
+  }
+
+  next() {
+    if (this.current || !this.queue.length) return;
+    const job = this.queue.shift();
+    this.current = job;
+    (this.worker ?? this.spawn()).postMessage({ id: job.id, file: job.file });
+  }
+
+  compute(file) {
+    let job;
+    const promise = new Promise((resolve, reject) => {
+      job = { id: ++this.seq, file, resolve, reject };
+    });
+    this.queue.push(job);
+    this.next();
+    const cancel = () => {
+      const i = this.queue.indexOf(job);
+      if (i >= 0) {
+        this.queue.splice(i, 1);
+        job.reject(new HashError('Checksum canceled', 'AbortError'));
+      } else if (this.current === job) {
+        this.worker?.postMessage({ id: job.id, cancel: true });
+      }
+    };
+    // A canceled job's rejection is expected; keep it from surfacing as unhandled.
+    promise.catch(() => {});
+    return { promise, cancel };
   }
 }
 

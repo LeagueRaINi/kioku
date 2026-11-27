@@ -147,18 +147,24 @@ async fn verify_once(state: &AppState, id: &str) -> anyhow::Result<()> {
         Checked::Missing => "stored object is missing".to_owned(),
         Checked::WrongLength(len) => format!("stored object has {len} bytes, expected {size}"),
         Checked::Digests(d) if d.total != size => format!("stored object has {} bytes, expected {size}", d.total),
-        Checked::Digests(d) => {
-            if d.root.to_hex().as_str() == file.root_hash {
-                sqlx::query("UPDATE files SET status = 'verified', sha256 = ?, verified_at = ? WHERE id = ?")
-                    .bind(&d.sha256)
-                    .bind(now())
-                    .bind(&file.id)
-                    .execute(&state.db)
-                    .await?;
-                tracing::debug!(file = %file.id, "file verified");
-                return Ok(());
-            }
+        Checked::Digests(d) if d.root.to_hex().as_str() != file.root_hash => {
             format!("root hash {} does not match {}", d.root.to_hex(), file.root_hash)
+        }
+        // The uploader's whole-file SHA-256 (or the one from an earlier pass) must match too.
+        Checked::Digests(d) if file.sha256.as_deref().is_some_and(|known| !known.eq_ignore_ascii_case(&d.sha256)) => {
+            format!("SHA-256 {} does not match {}", d.sha256, file.sha256.as_deref().unwrap_or_default())
+        }
+        Checked::Digests(d) => {
+            sqlx::query(
+                "UPDATE files SET status = 'verified', sha256 = ?, verified_at = ?, verify_method = 'read_back' WHERE id = ?",
+            )
+            .bind(&d.sha256)
+            .bind(now())
+            .bind(&file.id)
+            .execute(&state.db)
+            .await?;
+            tracing::debug!(file = %file.id, "file verified");
+            return Ok(());
         }
     };
     let updated = sqlx::query("UPDATE files SET status = 'corrupt', verified_at = ? WHERE id = ?")

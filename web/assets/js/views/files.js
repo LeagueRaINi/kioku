@@ -18,6 +18,7 @@ import { storageBackends } from '../storage-names.js';
 import { fromFileList, fromDataTransfer, dragHasFiles } from '../upload/sources.js';
 import { takeSharedFiles } from '../pwa.js';
 import { DotField } from '../components/reactive-bg.js';
+import { verifyLabel, verifyMethodText, confirmVerify, isBucketVerified } from '../verify.js';
 
 const collator = new Intl.Collator(undefined, { numeric: true, sensitivity: 'base' });
 const STATUS_ORDER = { verifying: 0, corrupt: 1, verified: 2 };
@@ -540,7 +541,7 @@ export function mount(root, ctx) {
       { label: 'Rename…', icon: 'pencil', hint: 'F2', onSelect: () => renameItem(item) },
       { label: 'Move…', icon: 'folder-move', onSelect: () => moveItems([item]) },
       { label: 'Details', icon: 'info', onSelect: () => showDetails(item) },
-      { label: 'Verify again', icon: 'shield-check', disabled: item.status === 'verifying', onSelect: () => verifyAgain(item) },
+      { label: verifyLabel(item.raw), icon: 'shield-check', disabled: item.status === 'verifying', onSelect: () => verifyAgain(item) },
       { separator: true },
       { label: 'Delete…', icon: 'trash', danger: true, hint: 'Del', onSelect: () => deleteItems([item]) },
     ];
@@ -707,6 +708,7 @@ export function mount(root, ctx) {
   }
 
   async function verifyAgain(item) {
+    if (!(await confirmVerify(item.raw))) return false;
     try {
       const file = await post(`/api/files/${encodeURIComponent(item.id)}/verify`);
       Object.assign(item, toItem('file', file));
@@ -717,18 +719,18 @@ export function mount(root, ctx) {
     } catch (err) {
       toast.error(err);
     }
+    return true;
   }
 
   async function showDetails(item) {
     const bodyEl = h('div', { class: 'details-sheet' }, h('div', { class: 'details-sheet__loading' }, spinner(24)));
     const dlBtn = { label: 'Download', icon: 'download', variant: 'secondary', onClick: () => { downloadFile(item); return false; } };
     const verifyBtn = {
-      label: 'Verify again',
+      label: verifyLabel(item.raw),
       icon: 'shield-check',
       variant: 'ghost',
       onClick: async () => {
-        await verifyAgain(item);
-        render(item.raw);
+        if (await verifyAgain(item)) render(item.raw);
         return false;
       },
     };
@@ -741,17 +743,20 @@ export function mount(root, ctx) {
     let backends = null; // admins only: id → backend, for the storage line
     function render(file) {
       const bytes = `${formatBytes(file.size)} (${formatNumber(file.size)} bytes)`;
+      const method = file.status === 'verified' ? verifyMethodText(file) : null;
+      const sha = hashValue(file.sha256, 'Copy SHA-256');
       mountEl(
         bodyEl,
         h('div', { class: 'details-sheet__hero' }, h('span', { class: 'ficon ficon--lg', dataset: { kind: fileKind(file.mime, file.name) } }, icon(fileIconName(file.mime, file.name), { size: 22 })), h('div', { class: 'details-sheet__status' }, statusBadge(file.status), file.verified_at ? h('span', { class: 'muted' }, `checked ${formatDateTime(file.verified_at)}`) : null)),
         detailList([
+          method ? ['Integrity', method] : null,
           ['Size', bytes],
           ['Type', h('code', null, file.mime)],
           ['Uploaded', formatDateTime(file.created_at)],
           backends ? ['Storage', backends.get(file.backend)?.name ?? file.backend] : null,
           ['Downloads', formatNumber(file.download_count)],
           ['Chunk size', formatBytes(file.chunk_size)],
-          ['SHA-256', hashValue(file.sha256, 'Copy SHA-256')],
+          ['SHA-256', file.sha256 && isBucketVerified(file) ? h('div', null, sha, h('div', { class: 'muted' }, '(computed by the uploader)')) : sha],
           ['Root hash (BLAKE3)', hashValue(file.root_hash, 'Copy root hash')],
         ]),
       );

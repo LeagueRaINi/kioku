@@ -38,6 +38,7 @@ pub struct FileRow {
     pub created_at: i64,
     pub verified_at: Option<i64>,
     pub download_count: i64,
+    pub verify_method: Option<String>,
 }
 
 #[derive(Clone, Debug, sqlx::FromRow, Serialize)]

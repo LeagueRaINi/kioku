@@ -7,7 +7,7 @@
 import { get, post, del, ApiError, parseErrorBody, errorMessage, notifyUnauthorized } from '../api.js';
 import { storageGet, storageSet } from '../dom.js';
 import { emit, refreshUsageSoon } from '../state.js';
-import { HashPool, hexToBytes } from './hash-pool.js';
+import { HashPool, FileSha256, HashError, hexToBytes } from './hash-pool.js';
 
 const MAX_ACTIVE_FILES = 3;
 const MAX_INFLIGHT = 4;
@@ -56,6 +56,31 @@ function readErrorMessage(err) {
   return `Hashing failed: ${err?.message || err}`;
 }
 
+// Direct-to-bucket uploads, tracked per bucket origin for this page session: an origin lands in
+// `blockedOrigins` once the bucket turned out to be unreachable from the browser (CORS / ETag not
+// exposed) → uploads to it relay through the server; in `provenOrigins` once a direct PUT returned a
+// readable ETag (later network errors to it are just errors). Per origin, because the default
+// backend can change while the page stays open.
+const blockedOrigins = new Set();
+const provenOrigins = new Set();
+
+function originOf(url) {
+  try {
+    return new URL(url, location.href).origin;
+  } catch {
+    return url;
+  }
+}
+
+/** Headers a page may not set on XHR (the browser derives them; setting them only logs an error). */
+const FORBIDDEN_HEADERS = new Set(['content-length', 'host', 'connection', 'keep-alive', 'transfer-encoding', 'te', 'trailer', 'upgrade', 'expect', 'date', 'origin', 'referer', 'cookie', 'cookie2', 'via', 'accept-charset', 'accept-encoding', 'access-control-request-headers', 'access-control-request-method', 'dnt']);
+
+/** S3-style error code from an XML error body (`<Code>BadDigest</Code>`), if readable. */
+function bucketErrorCode(text) {
+  const m = /<Code>([^<]+)<\/Code>/.exec(text || '');
+  return m ? m[1] : '';
+}
+
 let taskSeq = 0;
 let groupSeq = 0;
 
@@ -93,6 +118,9 @@ export class UploadTask {
     this.pollDelay = 1000;
     this.nextPoll = 0;
     this.polling = false;
+    this.direct = false; // chunks go browser → bucket (presign / PUT / commit)
+    this.bucketChecksums = false; // the bucket verifies on upload; completion comes back `verified`
+    this.shaJob = null; // whole-file SHA-256 {promise, cancel}
   }
 
   /** Bytes transferred (confirmed + in flight), for progress. */
@@ -385,6 +413,8 @@ export class UploadManager extends EventTarget {
     task.cursor = 0;
     task.retry = [];
     task.attempts.clear();
+    task.shaJob?.cancel();
+    task.shaJob = null;
   }
 
   fail(task, message, code = '') {
@@ -440,7 +470,8 @@ export class UploadManager extends EventTarget {
         this.buffers--;
         continue;
       }
-      this.send(job);
+      if (job.task.direct) this.sendDirect(job);
+      else this.send(job);
     }
   }
 
@@ -541,6 +572,10 @@ export class UploadManager extends EventTarget {
           task.doneChunks++;
         } else task.remote.add(i);
       }
+      task.direct = !!upload.direct;
+      task.bucketChecksums = !!upload.bucket_checksums;
+      // Whole-file SHA-256 streams beside the chunk uploads; `complete` sends it.
+      if (!task.shaJob) task.shaJob = this.fileSha().compute(task.file);
       this.setState(task, 'uploading');
       if (fresh && task.path.includes('/')) emit('files-changed', { folderId: task.folderId });
       if (task.doneChunks === task.chunkCount) this.finalize(task);
@@ -578,7 +613,7 @@ export class UploadManager extends EventTarget {
     const start = i * t.chunkSize;
     const len = t.chunkLength(i);
     this.pool.hashBlob(t.file.slice(start, start + len)).then(
-      ({ hash, buffer }) => {
+      ({ hash, sha256, buffer }) => {
         if (t.gen !== gen) {
           this.buffers--;
           this.schedule();
@@ -595,7 +630,7 @@ export class UploadManager extends EventTarget {
           this.buffers--;
           this.chunkDone(t, i);
         } else {
-          this.sendQueue.push({ task: t, idx: i, hash, buffer, gen, len });
+          this.sendQueue.push({ task: t, idx: i, hash, sha256, buffer, gen, len });
         }
         this.schedule();
       },
@@ -628,6 +663,7 @@ export class UploadManager extends EventTarget {
     xhr.open('PUT', `/api/uploads/${encodeURIComponent(t.uploadId)}/chunks/${idx}`);
     xhr.setRequestHeader('Content-Type', 'application/octet-stream');
     xhr.setRequestHeader('X-Chunk-Hash', hash);
+    if (job.sha256) xhr.setRequestHeader('X-Chunk-Sha256', job.sha256);
     xhr.upload.addEventListener('progress', (e) => {
       if (t.gen === gen && !settled) {
         t.inflight.set(idx, e.loaded);
@@ -668,6 +704,144 @@ export class UploadManager extends EventTarget {
       this.schedule();
     });
     xhr.send(buffer);
+  }
+
+  fileSha() {
+    if (!this.sha) this.sha = new FileSha256();
+    return this.sha;
+  }
+
+  /** The bucket at `origin` is not reachable from this page (CORS / ETag not exposed): relay to it from now on. */
+  blockDirect(t, origin) {
+    t.direct = false;
+    if (blockedOrigins.has(origin)) return;
+    blockedOrigins.add(origin);
+    this.dispatchEvent(new Event('directblocked'));
+  }
+
+  /** PUT one chunk to a presigned bucket URL with exactly the signed headers → {status, etag, text} | null (aborted). */
+  directPut(t, idx, gen, presigned, buffer) {
+    return new Promise((resolve) => {
+      const xhr = new XMLHttpRequest();
+      t.xhrs.add(xhr);
+      const done = (value) => {
+        t.xhrs.delete(xhr);
+        resolve(value);
+      };
+      xhr.open(presigned.method || 'PUT', presigned.url);
+      for (const [name, value] of Object.entries(presigned.headers || {})) {
+        if (!FORBIDDEN_HEADERS.has(name.toLowerCase())) xhr.setRequestHeader(name, value);
+      }
+      xhr.upload.addEventListener('progress', (e) => {
+        if (t.gen === gen) {
+          t.inflight.set(idx, e.loaded);
+          this.changed();
+        }
+      });
+      xhr.addEventListener('load', () => done({ status: xhr.status, etag: xhr.getResponseHeader('ETag'), text: xhr.responseText }));
+      xhr.addEventListener('error', () => done({ status: 0, etag: null, text: '' }));
+      xhr.addEventListener('timeout', () => done({ status: 0, etag: null, text: '' }));
+      xhr.addEventListener('abort', () => done(null));
+      xhr.send(buffer);
+    });
+  }
+
+  /**
+   * Direct mode: presign → PUT bytes to the bucket → read ETag → commit. The bucket checks the signed
+   * length and SHA-256. CORS-blocked first PUT or an unreadable ETag → relay (this chunk included).
+   */
+  async sendDirect(job) {
+    const { task: t, idx, hash, sha256, buffer, gen, len } = job;
+    const id = encodeURIComponent(t.uploadId);
+    this.inflightCount++;
+    t.inflight.set(idx, 0);
+    // What to do with the chunk afterwards; runs once the inflight slot has been released.
+    let next = null;
+    try {
+      let presigned;
+      try {
+        presigned = await post(`/api/uploads/${id}/chunks/${idx}/presign`, { blake3: hash, sha256 });
+      } catch (err) {
+        if (t.gen !== gen) next = () => this.releaseBuffer();
+        else if (err.code === 'not_direct') {
+          t.direct = false;
+          next = () => this.sendQueue.unshift(job);
+        } else next = () => this.chunkFailed(job, err);
+        return;
+      }
+      if (t.gen !== gen) {
+        next = () => this.releaseBuffer();
+        return;
+      }
+
+      const origin = originOf(presigned.url);
+      if (blockedOrigins.has(origin)) {
+        t.direct = false;
+        next = () => this.sendQueue.unshift(job);
+        return;
+      }
+      const put = await this.directPut(t, idx, gen, presigned, buffer);
+      if (!put || t.gen !== gen) {
+        next = () => this.releaseBuffer();
+        return;
+      }
+      if (put.status === 0) {
+        if (!provenOrigins.has(origin) && navigator.onLine) {
+          // The first direct PUT to this bucket never reached it: CORS blocks it.
+          this.blockDirect(t, origin);
+          next = () => this.sendQueue.unshift(job);
+        } else next = () => this.chunkFailed(job, new ApiError(0, 'network', 'Network error — check your connection.'));
+        return;
+      }
+      if (put.status >= 200 && put.status < 300) {
+        if (!put.etag) {
+          // ETag not exposed by the bucket's CORS rule: the chunk cannot be committed from here.
+          this.blockDirect(t, origin);
+          next = () => this.sendQueue.unshift(job);
+          return;
+        }
+        provenOrigins.add(origin);
+        try {
+          await this.withRetry(t, gen, () => post(`/api/uploads/${id}/chunks/${idx}/commit`, { etag: put.etag }));
+        } catch (err) {
+          if (err instanceof StaleError || t.gen !== gen) next = () => this.releaseBuffer();
+          else if (err.status === 409) {
+            // The server lost the presign record: start this chunk over.
+            next = () => {
+              this.releaseBuffer();
+              t.chunkState[idx] = 0;
+              t.retry.push(idx);
+            };
+          } else next = () => this.chunkFailed(job, err);
+          return;
+        }
+        next = () => {
+          this.releaseBuffer();
+          t.confirmed += len;
+          this.chunkDone(t, idx);
+        };
+        return;
+      }
+      const code = bucketErrorCode(put.text);
+      if (put.status === 400) {
+        // BadDigest & co: the bytes did not match the signed SHA-256 → re-read, re-hash, resend.
+        next = () => this.chunkFailed(job, new ApiError(422, 'chunk_hash_mismatch', code || 'The bucket rejected the chunk.'));
+      } else if (put.status === 403) {
+        // Expired (or otherwise refused) signature: presign again after a short backoff.
+        next = () => this.chunkFailed(job, new ApiError(503, 'presign_expired', 'The upload link expired.'));
+      } else {
+        next = () => this.chunkFailed(job, new ApiError(put.status, code || `bucket_${put.status}`, `The bucket rejected the upload${code ? ` (${code})` : ''}.`));
+      }
+    } finally {
+      this.inflightCount--;
+      if (t.gen === gen) t.inflight.delete(idx);
+      next?.();
+      this.schedule();
+    }
+  }
+
+  releaseBuffer() {
+    this.buffers--;
   }
 
   chunkFailed(job, err) {
@@ -741,10 +915,14 @@ export class UploadManager extends EventTarget {
       for (let i = 0; i < t.chunkCount; i++) hexToBytes(t.digests[i], all, i * 32);
       const { hash: root } = await this.pool.hashBytes(all.buffer);
       if (t.gen !== gen) return;
+      // The whole-file SHA-256 has been streaming since the upload started; usually it is done by now.
+      if (!t.shaJob) t.shaJob = this.fileSha().compute(t.file);
+      const sha256 = await t.shaJob.promise;
+      if (t.gen !== gen) return;
       const id = encodeURIComponent(t.uploadId);
       const res = await this.withRetry(t, gen, async () => {
         try {
-          return await post(`/api/uploads/${id}/complete`, { root_hash: root });
+          return await post(`/api/uploads/${id}/complete`, { root_hash: root, sha256 });
         } catch (err) {
           if (err.status !== 404) throw err;
           // A lost response to an earlier, successful complete: the upload id is now the file id.
@@ -761,6 +939,8 @@ export class UploadManager extends EventTarget {
       t.chunkState = null;
       t.digests = null;
       t.remote.clear();
+      t.shaJob = null;
+      // Bucket-checksum uploads come back `verified`; local ones are re-read by the server first.
       this.setState(t, res.file.status === 'verifying' ? 'verifying' : res.file.status);
       if (t.state === 'verifying') this.startPolling(t);
       emit('files-changed', { folderId: t.folderId });
@@ -771,10 +951,16 @@ export class UploadManager extends EventTarget {
         // The server is missing chunks: re-sync `received` and send what is missing.
         this.setState(t, 'queued');
         this.queue.unshift(t);
+      } else if (err.code === 'checksum_mismatch') {
+        // The bucket's checksum disagreed after assembly; the server dropped the object and the upload.
+        this.forget(t);
+        t.uploadId = null;
+        t.digests = null;
+        this.fail(t, errorMessage(err, 'The stored file did not match its checksums, so it was discarded. Retry to upload it again.'), err.code);
       } else if (err.code === 'root_hash_mismatch') {
         this.forget(t);
         this.fail(t, 'The file changed after the upload started, so the assembled file does not match. Restart to upload the current version.', err.code);
-      } else if (err.name === 'HashError') {
+      } else if (err instanceof HashError) {
         this.fail(t, readErrorMessage(err), 'read_error');
       } else {
         this.handleError(t, err);

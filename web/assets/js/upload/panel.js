@@ -7,6 +7,7 @@ import { showMenu } from '../components/menu.js';
 import { confirmDialog } from '../components/dialog.js';
 import { VirtualList } from '../components/vlist.js';
 import { tweenNumber, plainText } from '../effects.js';
+import { toast } from '../components/toast.js';
 import { UploadNetwork, openNetworkDialog } from './network.js';
 import { uploads, UploadManager, BUSY_STATES } from './engine.js';
 
@@ -51,7 +52,7 @@ function taskMeta(t) {
       return parts.join(' · ');
     }
     case 'finalizing':
-      return 'Computing root hash and assembling…';
+      return 'Finishing checksums and assembling…';
     case 'verifying':
       return 'Server is re-reading the stored file…';
     case 'verified':
@@ -411,6 +412,10 @@ export function createUploadPanel() {
   }
 
   uploads.addEventListener('change', scheduleRender);
+  // Fired once per page session when the bucket refuses browser uploads (CORS / ETag not exposed).
+  uploads.addEventListener('directblocked', () => {
+    toast('Direct uploads to the bucket are blocked (CORS) — uploading through the server. An admin can fix this under Storage.', { tone: 'warning', duration: 9000 });
+  });
   uploads.addEventListener('structure', () => {
     dismissed = false;
     rebuildRows();

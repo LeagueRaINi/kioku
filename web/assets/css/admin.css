@@ -747,6 +747,16 @@
     padding-top: var(--space-3);
     border-top: 1px solid var(--line-faint);
   }
+  .adm-tests,
+  .adm-cors {
+    display: grid;
+    gap: var(--space-2);
+  }
+  .adm-cors__rule {
+    white-space: pre;
+    overflow-x: auto;
+    word-break: normal;
+  }
   .adm-test {
     display: flex;
     align-items: flex-start;
@@ -764,6 +774,12 @@
   }
   .adm-test--fail {
     color: var(--danger);
+  }
+  .adm-test--warn {
+    color: var(--warning);
+  }
+  .adm-test--muted {
+    color: var(--text-3);
   }
   .adm-storage-note {
     display: flex;

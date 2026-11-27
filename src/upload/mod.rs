@@ -1,10 +1,12 @@
 //! Chunked, resumable, integrity-verified uploads (contract §6) and the background jobs that keep
 //! them healthy: at-rest verification of finished files and purging of abandoned uploads.
 
+mod direct;
 mod sharex;
 mod verify;
 
 use std::collections::HashMap;
+use std::num::NonZeroU32;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -17,6 +19,7 @@ use axum::{Json, Router};
 use bytes::{Bytes, BytesMut};
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
+use governor::{DefaultKeyedRateLimiter, Quota};
 use sqlx::SqliteConnection;
 use tokio::sync::{OwnedRwLockReadGuard, OwnedRwLockWriteGuard, OwnedSemaphorePermit, RwLock, Semaphore, mpsc};
 
@@ -24,6 +27,7 @@ use crate::auth::AuthUser;
 use crate::error::{AppError, AppResult};
 use crate::files;
 use crate::models::FileRow;
+use crate::storage::FinishedPart;
 use crate::settings::{MAX_CHUNK_SIZE, MIN_CHUNK_SIZE, effective_quota};
 use crate::state::AppState;
 use crate::util::{new_id, now};
@@ -42,12 +46,16 @@ const CHUNK_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 const BUDGET_WAIT: Duration = Duration::from_secs(60);
 /// Longest accepted upload `path`, in bytes.
 const MAX_PATH_BYTES: usize = 4096;
+/// Presign calls per user and second (also the burst).
+const PRESIGN_PER_SECOND: NonZeroU32 = NonZeroU32::MIN.saturating_add(63);
 
-/// Per-upload locks, verification queue, chunk memory budget, per-user chunk request slots.
+/// Per-upload locks, verification queue, chunk memory budget, per-user chunk request slots,
+/// per-user presign rate.
 pub struct TransferState {
     locks: Mutex<HashMap<String, Arc<RwLock<()>>>>,
     memory: Arc<Semaphore>,
     chunk_slots: Mutex<HashMap<String, usize>>,
+    presign_limiter: DefaultKeyedRateLimiter<String>,
     verify_tx: mpsc::UnboundedSender<String>,
     verify_rx: Mutex<Option<mpsc::UnboundedReceiver<String>>>,
     verify_jobs: Mutex<HashMap<String, VerifyJob>>,
@@ -74,6 +82,9 @@ impl TransferState {
             locks: Mutex::new(HashMap::new()),
             memory: Arc::new(Semaphore::new(MEMORY_BUDGET_MIB)),
             chunk_slots: Mutex::new(HashMap::new()),
+            presign_limiter: DefaultKeyedRateLimiter::keyed(
+                Quota::per_second(PRESIGN_PER_SECOND).allow_burst(PRESIGN_PER_SECOND),
+            ),
             verify_tx,
             verify_rx: Mutex::new(Some(verify_rx)),
             verify_jobs: Mutex::new(HashMap::new()),
@@ -208,13 +219,19 @@ struct UploadView {
     chunk_size: i64,
     chunk_count: i64,
     received: Vec<i64>,
+    /// Chunks can be presigned and sent straight to the bucket.
+    direct: bool,
+    /// The backend verifies stored parts with SHA-256 checksums (whole-file SHA-256 required at completion).
+    bucket_checksums: bool,
     created_at: i64,
     updated_at: i64,
 }
 
 impl UploadView {
-    fn new(row: UploadRow, received: Vec<i64>) -> Self {
+    fn new(state: &AppState, row: UploadRow, received: Vec<i64>) -> Self {
         Self {
+            direct: state.storage.direct_uploads(&row.backend),
+            bucket_checksums: state.storage.bucket_checksums(&row.backend),
             id: row.id,
             folder_id: row.folder_id,
             name: row.name,
@@ -235,19 +252,8 @@ pub fn spawn_background(state: AppState) {
     }
     let requeue_state = state.clone();
     tokio::spawn(async move {
-        match sqlx::query_scalar::<_, String>("SELECT id FROM files WHERE status = 'verifying' ORDER BY created_at")
-            .fetch_all(&requeue_state.db)
-            .await
-        {
-            Ok(ids) => {
-                if !ids.is_empty() {
-                    tracing::info!(count = ids.len(), "requeueing files awaiting verification");
-                }
-                for id in ids {
-                    requeue_state.transfer.enqueue_verify(&id);
-                }
-            }
-            Err(e) => tracing::error!("failed to requeue files awaiting verification: {e}"),
+        if let Err(e) = requeue(&requeue_state).await {
+            tracing::error!("failed to requeue files awaiting verification: {e}");
         }
     });
     tokio::spawn(async move {
@@ -255,11 +261,40 @@ pub fn spawn_background(state: AppState) {
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             interval.tick().await;
+            state.transfer.presign_limiter.retain_recent();
+            state.transfer.presign_limiter.shrink_to_fit();
             if let Err(e) = purge_stale(&state).await {
                 tracing::error!("stale upload purge failed: {e}");
             }
         }
     });
+}
+
+/// Files left in `verifying` by a restart: read-back passes resume only where the backend has no
+/// bucket checksums (or the bucket never vouched for the file); an interrupted deep verify of a
+/// bucket-verified file returns it to `verified`.
+async fn requeue(state: &AppState) -> AppResult<()> {
+    let pending = sqlx::query_as::<_, (String, String, Option<String>)>(
+        "SELECT id, backend, verify_method FROM files WHERE status = 'verifying' ORDER BY created_at",
+    )
+    .fetch_all(&state.db)
+    .await?;
+    let mut requeued = 0usize;
+    for (id, backend, verify_method) in pending {
+        if state.storage.bucket_checksums(&backend) && verify_method.is_some() {
+            sqlx::query("UPDATE files SET status = 'verified' WHERE id = ? AND status = 'verifying'")
+                .bind(&id)
+                .execute(&state.db)
+                .await?;
+        } else {
+            state.transfer.enqueue_verify(&id);
+            requeued += 1;
+        }
+    }
+    if requeued > 0 {
+        tracing::info!(count = requeued, "requeued files awaiting verification");
+    }
+    Ok(())
 }
 
 async fn purge_stale(state: &AppState) -> AppResult<()> {
@@ -319,6 +354,8 @@ pub fn router() -> Router<AppState> {
         .route("/api/uploads", get(list_uploads).post(create_upload))
         .route("/api/uploads/{id}", get(get_upload).delete(delete_upload))
         .route("/api/uploads/{id}/chunks/{index}", put(put_chunk).layer(DefaultBodyLimit::disable()))
+        .route("/api/uploads/{id}/chunks/{index}/presign", post(direct::presign))
+        .route("/api/uploads/{id}/chunks/{index}/commit", post(direct::commit))
         .route("/api/uploads/{id}/complete", post(complete_upload))
         .route("/api/sharex/upload", post(sharex::sharex_upload).layer(DefaultBodyLimit::disable()))
 }
@@ -332,11 +369,15 @@ async fn load_upload(db: &sqlx::SqlitePool, id: &str, owner_id: &str) -> AppResu
         .ok_or_else(|| AppError::not_found("Upload not found"))
 }
 
+/// Received chunk indices. A presigned chunk (`sha256` recorded, no part id yet) only counts once
+/// committed; relayed chunks on the local backend have neither.
 async fn received_chunks(db: &sqlx::SqlitePool, id: &str) -> AppResult<Vec<i64>> {
-    Ok(sqlx::query_scalar::<_, i64>("SELECT idx FROM upload_chunks WHERE upload_id = ? ORDER BY idx")
-        .bind(id)
-        .fetch_all(db)
-        .await?)
+    Ok(sqlx::query_scalar::<_, i64>(
+        "SELECT idx FROM upload_chunks WHERE upload_id = ? AND (part_id IS NOT NULL OR sha256 IS NULL) ORDER BY idx",
+    )
+    .bind(id)
+    .fetch_all(db)
+    .await?)
 }
 
 async fn list_uploads(State(state): State<AppState>, user: AuthUser) -> AppResult<Json<serde_json::Value>> {
@@ -346,7 +387,7 @@ async fn list_uploads(State(state): State<AppState>, user: AuthUser) -> AppResul
         .await?;
     let chunks = sqlx::query_as::<_, (String, i64)>(
         "SELECT c.upload_id, c.idx FROM upload_chunks c JOIN uploads u ON u.id = c.upload_id \
-         WHERE u.owner_id = ? ORDER BY c.upload_id, c.idx",
+         WHERE u.owner_id = ? AND (c.part_id IS NOT NULL OR c.sha256 IS NULL) ORDER BY c.upload_id, c.idx",
     )
     .bind(&user.id)
     .fetch_all(&state.db)
@@ -359,7 +400,7 @@ async fn list_uploads(State(state): State<AppState>, user: AuthUser) -> AppResul
         .into_iter()
         .map(|row| {
             let got = received.remove(&row.id).unwrap_or_default();
-            UploadView::new(row, got)
+            UploadView::new(&state, row, got)
         })
         .collect();
     Ok(Json(serde_json::json!({ "items": items })))
@@ -373,7 +414,7 @@ async fn get_upload(
     let Path(id) = path?;
     let row = load_upload(&state.db, &id, &user.id).await?;
     let received = received_chunks(&state.db, &id).await?;
-    Ok(Json(UploadView::new(row, received)))
+    Ok(Json(UploadView::new(&state, row, received)))
 }
 
 #[derive(Deserialize)]
@@ -604,6 +645,8 @@ async fn init_upload(state: &AppState, new: NewUpload) -> AppResult<UploadView> 
         }
     }
     Ok(UploadView {
+        direct: state.storage.direct_uploads(&new.backend),
+        bucket_checksums: state.storage.bucket_checksums(&new.backend),
         id: new.id,
         folder_id: target,
         name: new.name,
@@ -632,6 +675,15 @@ fn chunk_len(upload: &UploadRow, index: u32) -> u64 {
     let chunk_size = upload.chunk_size.unsigned_abs();
     let offset = u64::from(index) * chunk_size;
     size.saturating_sub(offset).min(chunk_size)
+}
+
+/// Parses and range-checks a chunk index from the path.
+fn chunk_index(upload: &UploadRow, raw: &str) -> AppResult<u32> {
+    let index: u32 = raw.parse().map_err(|_| invalid_chunk("Invalid chunk index"))?;
+    if i64::from(index) >= upload.chunk_count {
+        return Err(invalid_chunk(format!("Chunk index {index} out of range (0..{})", upload.chunk_count)));
+    }
+    Ok(index)
 }
 
 /// Buffers exactly `expected` bytes, aborting as soon as the body is longer or stalls.
@@ -676,10 +728,7 @@ async fn put_chunk(
         AppError::new(StatusCode::TOO_MANY_REQUESTS, "too_many_requests", "Too many concurrent chunk uploads")
     })?;
     let upload = load_upload(&state.db, &id, &user.id).await?;
-    let index: u32 = index.parse().map_err(|_| invalid_chunk("Invalid chunk index"))?;
-    if i64::from(index) >= upload.chunk_count {
-        return Err(invalid_chunk(format!("Chunk index {index} out of range (0..{})", upload.chunk_count)));
-    }
+    let index = chunk_index(&upload, &index)?;
     let expected = chunk_len(&upload, index);
     let expected_hash = headers
         .get("x-chunk-hash")
@@ -693,17 +742,22 @@ async fn put_chunk(
         }
     }
     let expected = usize::try_from(expected).map_err(AppError::internal)?;
+    // Object stores verify every part against its SHA-256, so the relay computes it.
+    let bucket = state.storage.bucket_checksums(&upload.backend);
+    let declared_sha256 = headers.get("x-chunk-sha256").and_then(|v| v.to_str().ok()).and_then(direct::parse_sha256);
 
     // Bound the RAM held by concurrently buffered chunks.
     let _memory = acquire_budget(&state.transfer, expected).await?;
 
     let data = read_chunk_body(body, expected).await?;
-    let (data, actual) = tokio::task::spawn_blocking(move || {
+    let (data, actual, sha256) = tokio::task::spawn_blocking(move || {
         let hash = blake3_rayon(&data);
-        (data, hash)
+        let sha256 = bucket.then(|| direct::sha256_of(&data));
+        (data, hash, sha256)
     })
     .await?;
-    if actual != expected_hash {
+    let sha_mismatch = matches!((declared_sha256, sha256), (Some(declared), Some(actual)) if declared != actual);
+    if actual != expected_hash || sha_mismatch {
         return Err(AppError::new(
             StatusCode::UNPROCESSABLE_ENTITY,
             "chunk_hash_mismatch",
@@ -717,16 +771,18 @@ async fn put_chunk(
     let offset = u64::from(index) * upload.chunk_size.unsigned_abs();
     let part_id = state
         .storage
-        .put_chunk(&upload.backend, &upload.id, upload.backend_upload_id.as_deref(), index, offset, data)
+        .put_chunk(&upload.backend, &upload.id, upload.backend_upload_id.as_deref(), index, offset, data, sha256)
         .await?;
     let mut tx = state.db.begin_with("BEGIN IMMEDIATE").await?;
     sqlx::query(
-        "INSERT INTO upload_chunks (upload_id, idx, hash, part_id) VALUES (?, ?, ?, ?) \
-         ON CONFLICT (upload_id, idx) DO UPDATE SET hash = excluded.hash, part_id = excluded.part_id",
+        "INSERT INTO upload_chunks (upload_id, idx, hash, sha256, part_id) VALUES (?, ?, ?, ?, ?) \
+         ON CONFLICT (upload_id, idx) DO UPDATE SET hash = excluded.hash, sha256 = excluded.sha256, \
+         part_id = excluded.part_id",
     )
     .bind(&upload.id)
     .bind(i64::from(index))
     .bind(actual.to_hex().to_string())
+    .bind(sha256.map(hex::encode))
     .bind(part_id.as_deref())
     .execute(&mut *tx)
     .await?;
@@ -742,6 +798,9 @@ async fn put_chunk(
 #[derive(Deserialize)]
 struct CompleteUpload {
     root_hash: String,
+    /// Whole-file SHA-256 (hex) computed by the uploader; required for object-store backends.
+    #[serde(default)]
+    sha256: Option<String>,
 }
 
 fn root_mismatch() -> AppError {
@@ -757,14 +816,31 @@ async fn complete_upload(
     let Path(id) = path?;
     let Json(req) = body?;
     let claimed = blake3::Hash::from_hex(req.root_hash.trim()).map_err(|_| root_mismatch())?;
+    let sha256 = match req.sha256.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(hex_digest) => Some(
+            direct::parse_sha256(hex_digest)
+                .ok_or_else(|| AppError::bad_request("invalid_sha256", "sha256 must be 64 hex characters"))?,
+        ),
+        None => None,
+    };
     // Detached: a dropped connection must not cancel between the storage and the DB step.
     let task_state = state.clone();
     let owner_id = user.id;
-    let file = tokio::spawn(async move { complete_inner(&task_state, &id, &owner_id, claimed).await }).await??;
+    let file = tokio::spawn(async move { complete_inner(&task_state, &id, &owner_id, claimed, sha256, true).await })
+        .await??;
     Ok(Json(serde_json::json!({ "file": file })))
 }
 
-async fn complete_inner(state: &AppState, id: &str, owner_id: &str, claimed: blake3::Hash) -> AppResult<FileRow> {
+/// Completes an upload whose chunks are all received. `sha256` is the uploader's whole-file
+/// SHA-256; `require_sha256` is false only for server-side ingests.
+async fn complete_inner(
+    state: &AppState,
+    id: &str,
+    owner_id: &str,
+    claimed: blake3::Hash,
+    sha256: Option<[u8; 32]>,
+    require_sha256: bool,
+) -> AppResult<FileRow> {
     let _lock = state.transfer.write_lock(id).await;
     let Some(upload) = sqlx::query_as::<_, UploadRow>("SELECT * FROM uploads WHERE id = ? AND owner_id = ?")
         .bind(id)
@@ -784,8 +860,13 @@ async fn complete_inner(state: &AppState, id: &str, owner_id: &str, claimed: bla
         }
         return Ok(file);
     };
-    let chunks = sqlx::query_as::<_, (i64, String, Option<String>)>(
-        "SELECT idx, hash, part_id FROM upload_chunks WHERE upload_id = ? ORDER BY idx",
+    let bucket = state.storage.bucket_checksums(&upload.backend);
+    if bucket && require_sha256 && sha256.is_none() {
+        return Err(AppError::bad_request("missing_sha256", "The whole-file sha256 is required for this storage"));
+    }
+    let chunks = sqlx::query_as::<_, direct::ChunkRow>(
+        "SELECT idx, hash, sha256, part_id FROM upload_chunks \
+         WHERE upload_id = ? AND (part_id IS NOT NULL OR sha256 IS NULL) ORDER BY idx",
     )
     .bind(&upload.id)
     .fetch_all(&state.db)
@@ -798,25 +879,33 @@ async fn complete_inner(state: &AppState, id: &str, owner_id: &str, claimed: bla
         ));
     }
     let mut root = blake3::Hasher::new();
-    let mut parts = Vec::with_capacity(chunks.len());
-    for (position, (idx, hash, part_id)) in chunks.into_iter().enumerate() {
-        let digest = blake3::Hash::from_hex(&hash).map_err(AppError::internal)?;
-        if usize::try_from(idx).ok() != Some(position) {
+    for (position, chunk) in chunks.iter().enumerate() {
+        let digest = blake3::Hash::from_hex(&chunk.hash).map_err(AppError::internal)?;
+        if usize::try_from(chunk.idx).ok() != Some(position) {
             return Err(AppError::internal(format!("upload {} has a gap at chunk {position}", upload.id)));
         }
         root.update(digest.as_bytes());
-        parts.push(part_id);
     }
     let root = root.finalize();
     if root != claimed {
         return Err(root_mismatch());
     }
+    let sha256_hex = sha256.map(hex::encode);
 
-    state
-        .storage
-        .finish_upload(&upload.backend, &upload.id, upload.backend_upload_id.as_deref(), parts)
-        .await?;
-    let file = match finalize_upload(state, &upload, &root.to_hex()).await {
+    let completion = if bucket {
+        match direct::finish_object_store(state, &upload, &chunks, sha256.as_ref()).await? {
+            direct::BucketVerdict::Verified => Completion::BucketVerified,
+            direct::BucketVerdict::ReadBack => Completion::ReadBack,
+        }
+    } else {
+        let parts = chunks.iter().map(|c| FinishedPart { part_id: c.part_id.clone(), sha256: None }).collect();
+        state
+            .storage
+            .finish_upload(&upload.backend, &upload.id, upload.backend_upload_id.as_deref(), parts)
+            .await?;
+        Completion::ReadBack
+    };
+    let file = match finalize_upload(state, &upload, &root.to_hex(), sha256_hex.as_deref(), completion).await {
         Ok(file) => file,
         Err(e) => {
             if let Err(delete_err) = state.storage.delete(&upload.backend, &upload.id).await {
@@ -825,17 +914,39 @@ async fn complete_inner(state: &AppState, id: &str, owner_id: &str, claimed: bla
             return Err(e);
         }
     };
-    state.transfer.enqueue_verify(&file.id);
+    if file.status == "verifying" {
+        state.transfer.enqueue_verify(&file.id);
+    }
     Ok(file)
 }
 
-async fn finalize_upload(state: &AppState, upload: &UploadRow, root_hash: &str) -> AppResult<FileRow> {
+/// How a completed upload's at-rest integrity is established.
+#[derive(Clone, Copy)]
+enum Completion {
+    /// The bucket's checksums matched: `verified` now, no read-back.
+    BucketVerified,
+    /// `verifying` until the read-back pass has run.
+    ReadBack,
+}
+
+async fn finalize_upload(
+    state: &AppState,
+    upload: &UploadRow,
+    root_hash: &str,
+    sha256: Option<&str>,
+    completion: Completion,
+) -> AppResult<FileRow> {
+    let created_at = now();
+    let (status, verified_at, verify_method) = match completion {
+        Completion::BucketVerified => ("verified", Some(created_at), Some("bucket_checksum")),
+        Completion::ReadBack => ("verifying", None, None),
+    };
     let mut tx = state.db.begin_with("BEGIN IMMEDIATE").await?;
     let name = files::unique_name(&mut tx, &upload.owner_id, upload.folder_id.as_deref(), &upload.name).await?;
     sqlx::query(
         "INSERT INTO files (id, owner_id, folder_id, name, size, mime, backend, chunk_size, root_hash, sha256, \
-         status, created_at, verified_at, download_count) \
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 'verifying', ?, NULL, 0)",
+         status, created_at, verified_at, download_count, verify_method) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)",
     )
     .bind(&upload.id)
     .bind(&upload.owner_id)
@@ -846,7 +957,11 @@ async fn finalize_upload(state: &AppState, upload: &UploadRow, root_hash: &str) 
     .bind(&upload.backend)
     .bind(upload.chunk_size)
     .bind(root_hash)
-    .bind(now())
+    .bind(sha256)
+    .bind(status)
+    .bind(created_at)
+    .bind(verified_at)
+    .bind(verify_method)
     .execute(&mut *tx)
     .await?;
     sqlx::query("DELETE FROM uploads WHERE id = ?").bind(&upload.id).execute(&mut *tx).await?;

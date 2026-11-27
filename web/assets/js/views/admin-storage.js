@@ -4,7 +4,7 @@ import { h, mount as setChildren } from '../dom.js';
 import { get, post, patch, del, errorMessage, superseded } from '../api.js';
 import { icon } from '../icons.js';
 import { formatBytes, formatDate, formatNumber, pluralize } from '../format.js';
-import { badge, button, emptyState, errorState, field, input, pageHeader, select, setTitle, skeletonCards, switchControl, withBusy } from '../components/ui.js';
+import { badge, button, copyButton, emptyState, errorState, field, input, pageHeader, select, setTitle, skeletonCards, switchControl, withBusy } from '../components/ui.js';
 import { openDialog, confirmDialog } from '../components/dialog.js';
 import { toast } from '../components/toast.js';
 import { invalidateStorageBackends } from '../storage-names.js';
@@ -21,15 +21,40 @@ function describeTest(result) {
   return `Failed${where}: ${result.error || 'unknown error'}`;
 }
 
+/** Browser → bucket CORS probe (direct uploads); `not_applicable` shows nothing. */
+const CORS_TEXT = {
+  ok: 'CORS allows direct browser uploads',
+  missing: 'CORS rule missing — browsers cannot upload to the bucket directly, so uploads go through the server',
+  unknown: 'CORS could not be checked',
+};
+const CORS_TONE = { ok: 'adm-test--ok', missing: 'adm-test--warn', unknown: 'adm-test--muted' };
+
 function testLine() {
-  return h('p', { class: 'adm-test', role: 'status', hidden: true });
+  return h('div', { class: 'adm-tests', role: 'status', hidden: true });
 }
 
 function showTest(el, result) {
   el.hidden = false;
-  el.classList.toggle('adm-test--ok', !!result.ok);
-  el.classList.toggle('adm-test--fail', !result.ok);
-  el.replaceChildren(icon(result.ok ? 'check-circle' : 'alert', { size: 14 }), h('span', null, describeTest(result)));
+  const lines = [h('p', { class: ['adm-test', result.ok ? 'adm-test--ok' : 'adm-test--fail'] }, icon(result.ok ? 'check-circle' : 'alert', { size: 14 }), h('span', null, describeTest(result)))];
+  if (result.warning) lines.push(h('p', { class: ['adm-test', 'adm-test--warn'] }, icon('alert', { size: 14 }), h('span', null, result.warning)));
+  if (result.cors && result.cors !== 'not_applicable') {
+    const label = CORS_TEXT[result.cors] ?? `CORS: ${result.cors}`;
+    lines.push(
+      h('p', { class: ['adm-test', CORS_TONE[result.cors] ?? 'adm-test--muted'] }, icon(result.cors === 'ok' ? 'check-circle' : 'alert', { size: 14 }), h('span', null, result.cors_detail ? `${label} · ${result.cors_detail}` : label)),
+    );
+  }
+  el.replaceChildren(...lines);
+}
+
+/** Copyable fallback when the server could not set the bucket's CORS policy itself. */
+function showCorsRule(el, res) {
+  const rule = typeof res.rule === 'string' ? res.rule : JSON.stringify(res.rule, null, 2);
+  el.hidden = false;
+  el.replaceChildren(
+    h('p', { class: 'adm-test adm-test--fail' }, icon('alert', { size: 14 }), h('span', null, `Could not apply the CORS rule${res.error ? `: ${res.error}` : '.'}`)),
+    h('p', { class: 'adm-note' }, 'Paste into Cloudflare dashboard → R2 → bucket → Settings → CORS policy'),
+    h('div', { class: 'tokens-code' }, h('code', { class: 'tokens-code__text adm-cors__rule' }, rule), copyButton(rule, { label: 'Copy CORS rule' })),
+  );
 }
 
 /** One form control per Field, generated from the descriptor. Returns {el, read(), validate()}. */
@@ -237,6 +262,21 @@ export function mount(root, ctx) {
       }
     });
     const defaultBtn = button({ label: 'Set as default', icon: 'check', size: 'sm', disabled: !b.enabled || b.status !== 'ok' });
+    const directUploads = b.config?.direct_uploads === true && (b.kind === 'r2' || b.kind === 's3');
+    const corsBox = h('div', { class: 'adm-cors', hidden: true });
+    const corsBtn = directUploads ? button({ label: 'Apply CORS rule', icon: 'shield-check', size: 'sm' }) : null;
+    corsBtn?.addEventListener('click', async () => {
+      try {
+        const res = await withBusy(corsBtn, () => post(`${backendPath(b.id)}/cors`));
+        if (res.applied) {
+          corsBox.hidden = true;
+          corsBox.replaceChildren();
+          toast.success(`CORS rule applied to ${b.name}`);
+        } else showCorsRule(corsBox, res);
+      } catch (err) {
+        toast.error(errorMessage(err));
+      }
+    });
     if (defaultBtn.disabled) defaultBtn.title = 'Only an enabled backend with a working connection can be the default';
     defaultBtn.addEventListener('click', () => act(defaultBtn, () => post(`${backendPath(b.id)}/default`), `${b.name} is now the default for new uploads`));
     const editBtn = button({ label: 'Edit', icon: 'pencil', size: 'sm', variant: 'ghost' });
@@ -289,7 +329,8 @@ export function mount(root, ctx) {
       b.status === 'error' && b.error ? h('p', { class: 'adm-backend__error' }, icon('alert', { size: 14 }), h('span', null, b.error)) : null,
       h('p', { class: 'adm-backend__usage num' }, usageParts.join(' · ')),
       result,
-      h('div', { class: 'adm-backend__actions' }, testBtn, b.is_default ? null : defaultBtn, editBtn, toggleBtn, deleteBtn),
+      corsBox,
+      h('div', { class: 'adm-backend__actions' }, testBtn, corsBtn, b.is_default ? null : defaultBtn, editBtn, toggleBtn, deleteBtn),
     );
   }
 

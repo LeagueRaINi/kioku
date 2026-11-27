@@ -6,10 +6,12 @@
 //! [`KINDS`]; validation, secret masking, the connection probe and the admin form are generic.
 
 mod api;
+mod cors;
 mod kind;
 mod local;
 mod probe;
 mod s3;
+mod wire;
 
 use std::collections::HashMap;
 use std::ops::Range;
@@ -46,10 +48,21 @@ pub trait Backend: Send + Sync + 'static {
     /// final size (> 0 means the object is not empty). Implementations must accept chunks beyond
     /// `size` and must not truncate the object to it.
     async fn begin_upload(&self, id: &str, size: u64) -> AppResult<Option<String>>;
-    /// Store one chunk (`offset = index * chunk_size`); returns a part id to persist, if any.
-    async fn put_chunk(&self, id: &str, session: Option<&str>, index: u32, offset: u64, data: Bytes) -> AppResult<Option<String>>;
+    /// Store one chunk (`offset = index * chunk_size`, `index` 0-based); returns a part id to
+    /// persist, if any. `sha256` is the chunk's digest when the caller computed it; backends with
+    /// bucket checksums make the bucket verify it.
+    async fn put_chunk(
+        &self,
+        id: &str,
+        session: Option<&str>,
+        index: u32,
+        offset: u64,
+        data: Bytes,
+        sha256: Option<[u8; 32]>,
+    ) -> AppResult<Option<String>>;
     /// Make the object durable and readable; idempotent. Zero-byte objects have no parts.
-    async fn finish_upload(&self, id: &str, session: Option<&str>, parts: Vec<Option<String>>) -> AppResult<()>;
+    /// Returns the object's composite checksum when the backend reports it on completion.
+    async fn finish_upload(&self, id: &str, session: Option<&str>, parts: Vec<FinishedPart>) -> AppResult<Option<String>>;
     /// Drop an unfinished upload; a missing upload is Ok.
     async fn abort_upload(&self, id: &str, session: Option<&str>) -> AppResult<()>;
     /// Stream exactly `range` (None = everything); a missing object is `AppError::not_found`.
@@ -69,6 +82,101 @@ pub trait Backend: Send + Sync + 'static {
     fn direct_origin(&self) -> Option<String> {
         None
     }
+    /// Stored objects are protected by bucket-side SHA-256 checksums.
+    fn bucket_checksums(&self) -> bool {
+        false
+    }
+    /// `presign_part` can return URLs (browsers may upload parts straight to the backend).
+    fn direct_uploads(&self) -> bool {
+        false
+    }
+    /// Presigned upload of chunk `index` (0-based) of a multipart session, bound to exactly `len`
+    /// bytes with SHA-256 `sha256`. `None` = no direct uploads.
+    async fn presign_part(
+        &self,
+        _id: &str,
+        _session: &str,
+        _index: u32,
+        _len: u64,
+        _sha256: &[u8; 32],
+    ) -> AppResult<Option<PresignedPart>> {
+        Ok(None)
+    }
+    /// Every uploaded part of a multipart session, in part order.
+    async fn list_parts(&self, _id: &str, _session: &str) -> AppResult<Vec<PartInfo>> {
+        Err(backend_message("this storage backend has no multipart sessions"))
+    }
+    /// Size and checksum of a finished object as the backend reports them.
+    async fn object_checksum(&self, _id: &str) -> AppResult<ObjectChecksum> {
+        Err(backend_message("this storage backend reports no object checksums"))
+    }
+    /// Whether browsers on `origin` may send presigned part uploads (CORS preflight).
+    async fn check_cors(&self, _origin: &str) -> CorsCheck {
+        CorsCheck::not_applicable()
+    }
+    /// Adds a CORS rule for `origin` to the bucket unless one already allows it; `None` = not applicable.
+    async fn apply_cors(&self, _origin: &str) -> Option<CorsApply> {
+        None
+    }
+}
+
+/// A presigned part upload: `PUT` the chunk to `url` sending exactly `headers` (the browser adds
+/// the signed `Content-Length` itself).
+#[derive(Clone, Debug)]
+pub struct PresignedPart {
+    pub url: String,
+    pub headers: Vec<(String, String)>,
+    /// Unix seconds.
+    pub expires_at: i64,
+}
+
+/// One uploaded part as listed by the bucket.
+#[derive(Clone, Debug)]
+pub struct PartInfo {
+    /// 0-based chunk index (= part number - 1).
+    pub index: u32,
+    pub size: u64,
+    /// As reported (usually quoted).
+    pub etag: String,
+    pub sha256: Option<[u8; 32]>,
+}
+
+/// What `finish_upload` needs per part (all chunks, index order).
+#[derive(Clone, Debug)]
+pub struct FinishedPart {
+    /// Part id returned by `put_chunk`, or the ETag the bucket returned to a direct upload.
+    pub part_id: Option<String>,
+    pub sha256: Option<[u8; 32]>,
+}
+
+/// A finished object as reported by the bucket.
+#[derive(Clone, Debug)]
+pub struct ObjectChecksum {
+    pub size: u64,
+    /// `"<base64>-<parts>"` for multipart objects, plain base64 (full-object SHA-256) for single PUTs.
+    pub composite_sha256: Option<String>,
+}
+
+/// Result of a CORS preflight check: `status` is `ok`, `missing`, `not_applicable` or `unknown`.
+#[derive(Clone, Debug)]
+pub struct CorsCheck {
+    pub status: &'static str,
+    pub detail: Option<String>,
+}
+
+impl CorsCheck {
+    pub fn not_applicable() -> Self {
+        Self { status: "not_applicable", detail: None }
+    }
+}
+
+/// Result of adding a CORS rule: `rule` is the rule in the JSON form the Cloudflare dashboard and
+/// the S3 API documentation use, for manual pasting when `applied` is false.
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct CorsApply {
+    pub applied: bool,
+    pub rule: Value,
+    pub error: Option<String>,
 }
 
 /// Response metadata a direct download URL makes the backend answer with.
@@ -275,23 +383,25 @@ impl Storage {
         index: u32,
         offset: u64,
         data: bytes::Bytes,
+        sha256: Option<[u8; 32]>,
     ) -> AppResult<Option<String>> {
         check_id(id)?;
         self.get(backend)?
-            .put_chunk(id, session, index, offset, data)
+            .put_chunk(id, session, index, offset, data, sha256)
             .await
             .map_err(|e| outward(backend, e))
     }
 
-    /// Finalize. `parts[i]` = part id returned for chunk i (all chunks, index order). Afterwards the
-    /// object is durable and readable through `read`. Must work for zero-byte objects (no parts).
+    /// Finalize. `parts[i]` = part id and SHA-256 of chunk i (all chunks, index order). Afterwards
+    /// the object is durable and readable through `read`. Must work for zero-byte objects (no parts).
+    /// Returns the composite checksum if the bucket reported one (else ask `object_checksum`).
     pub async fn finish_upload(
         &self,
         backend: &str,
         id: &str,
         session: Option<&str>,
-        parts: Vec<Option<String>>,
-    ) -> AppResult<()> {
+        parts: Vec<FinishedPart>,
+    ) -> AppResult<Option<String>> {
         check_id(id)?;
         self.get(backend)?
             .finish_upload(id, session, parts)
@@ -336,6 +446,48 @@ impl Storage {
     /// Origins (`scheme://host[:port]`) direct URLs can point to, for the CSP. Cheap (cached, refreshed on backend changes).
     pub fn direct_origins(&self) -> Vec<String> {
         self.read_registry().direct_origins.clone()
+    }
+
+    /// True for backends whose stored objects are protected by bucket-side SHA-256 checksums (r2/s3): Transfer skips the automatic read-back for them.
+    pub fn bucket_checksums(&self, backend: &str) -> bool {
+        self.get(backend).is_ok_and(|instance| instance.bucket_checksums())
+    }
+
+    /// True when `presign_part` can return URLs for this backend (live object store with `direct_uploads` on). No I/O.
+    pub fn direct_uploads(&self, backend: &str) -> bool {
+        self.get(backend).is_ok_and(|instance| instance.direct_uploads())
+    }
+
+    /// Presigned UploadPart for one chunk: signs `Content-Length = len` and `x-amz-checksum-sha256 = base64(sha256)`
+    /// so the bucket only accepts exactly that many bytes with exactly that digest. Ok(None) when the backend has no direct uploads (local, or `direct_uploads` off).
+    pub async fn presign_part(
+        &self,
+        backend: &str,
+        id: &str,
+        session: &str,
+        index: u32,
+        len: u64,
+        sha256: &[u8; 32],
+    ) -> AppResult<Option<PresignedPart>> {
+        check_id(id)?;
+        self.get(backend)?
+            .presign_part(id, session, index, len, sha256)
+            .await
+            .map_err(|e| outward(backend, e))
+    }
+
+    /// All uploaded parts of a multipart session (paginated internally); a session the bucket
+    /// does not know is `AppError::not_found`.
+    pub async fn list_parts(&self, backend: &str, id: &str, session: &str) -> AppResult<Vec<PartInfo>> {
+        check_id(id)?;
+        self.get(backend)?.list_parts(id, session).await.map_err(|e| outward(backend, e))
+    }
+
+    /// Size and checksum of a finished object as reported by the bucket (`HeadObject`, checksum mode enabled);
+    /// a missing object is `AppError::not_found`.
+    pub async fn object_checksum(&self, backend: &str, id: &str) -> AppResult<ObjectChecksum> {
+        check_id(id)?;
+        self.get(backend)?.object_checksum(id).await.map_err(|e| outward(backend, e))
     }
 
     /// Hot path: clone the instance out of a short read lock.

@@ -17,7 +17,7 @@ use tokio::io::AsyncReadExt;
 use tokio_util::io::ReaderStream;
 
 use super::kind::{self, Field, FieldKind, Kind};
-use super::{Backend, BuildCtx, ByteStream, backend_error, empty_stream};
+use super::{Backend, BuildCtx, ByteStream, FinishedPart, backend_error, empty_stream};
 use crate::error::{AppError, AppResult};
 
 pub static KIND: Kind = Kind {
@@ -100,7 +100,15 @@ impl Backend for LocalStore {
         Ok(None)
     }
 
-    async fn put_chunk(&self, id: &str, _session: Option<&str>, _index: u32, offset: u64, data: Bytes) -> AppResult<Option<String>> {
+    async fn put_chunk(
+        &self,
+        id: &str,
+        _session: Option<&str>,
+        _index: u32,
+        offset: u64,
+        data: Bytes,
+        _sha256: Option<[u8; 32]>,
+    ) -> AppResult<Option<String>> {
         let path = self.part_path(id);
         let cache = Arc::clone(&self.open_parts);
         let id = id.to_owned();
@@ -124,7 +132,7 @@ impl Backend for LocalStore {
         }
     }
 
-    async fn finish_upload(&self, id: &str, _session: Option<&str>, _parts: Vec<Option<String>>) -> AppResult<()> {
+    async fn finish_upload(&self, id: &str, _session: Option<&str>, _parts: Vec<FinishedPart>) -> AppResult<Option<String>> {
         let cached = lock(&self.open_parts).remove(id);
         let part = self.part_path(id);
         let shard = self.shard_dir(id);
@@ -149,7 +157,8 @@ impl Backend for LocalStore {
             }
             sync_dir(&shard)
         })
-        .await
+        .await?;
+        Ok(None)
     }
 
     async fn abort_upload(&self, id: &str, _session: Option<&str>) -> AppResult<()> {

@@ -8,6 +8,7 @@ import { confirmDialog } from '../components/dialog.js';
 import { menuButton } from '../components/menu.js';
 import { toast } from '../components/toast.js';
 import { storageBackends } from '../storage-names.js';
+import { verifyLabel, confirmVerify } from '../verify.js';
 
 const LIMIT = 100;
 const POLL_MS = 4000;
@@ -258,7 +259,7 @@ export function mount(root, ctx) {
     return [
       { label: 'Preview', icon: 'eye', onSelect: () => preview(f) },
       { label: 'Download', icon: 'download', disabled: f.status === 'corrupt', hint: f.status === 'corrupt' ? 'Corrupt' : undefined, onSelect: () => downloadUrl(`${filePath(f.id)}/download`) },
-      { label: 'Verify again', icon: 'shield-check', disabled: f.status === 'verifying', onSelect: () => verify(rec) },
+      { label: verifyLabel(f), icon: 'shield-check', disabled: f.status === 'verifying', onSelect: () => verify(rec) },
       { separator: true },
       { label: 'Delete…', icon: 'trash', danger: true, onSelect: () => remove(rec) },
     ];
@@ -276,6 +277,7 @@ export function mount(root, ctx) {
 
   async function verify(rec) {
     const name = rec.file.name;
+    if (!(await confirmVerify(rec.file))) return;
     try {
       const file = await post(`${filePath(rec.file.id)}/verify`);
       applyFile(rec, { ...rec.file, ...file, status: 'verifying' });

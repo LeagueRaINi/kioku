@@ -14,9 +14,11 @@ use axum::extract::{FromRequest, Multipart, Request, State};
 use axum::http::{StatusCode, header};
 use bytes::{Bytes, BytesMut};
 use futures_util::{Stream, StreamExt};
+use sha2::{Digest, Sha256};
 use tokio::sync::OwnedSemaphorePermit;
 use tokio::time::Instant;
 
+use super::direct::sha256_of;
 use super::{
     CHUNK_IDLE_TIMEOUT, MAX_CHUNKS, acquire_budget, blake3_rayon, choose_chunk_size, complete_inner, discard_stored,
     drop_upload_row, ensure_folders, lock, quota_exceeded,
@@ -250,6 +252,7 @@ async fn ingest(
     };
 
     let upload = Upload {
+        bucket: state.storage.bucket_checksums(&backend),
         state,
         owner_id: &user.id,
         id: &id,
@@ -268,8 +271,8 @@ async fn ingest(
         if stored.rows_affected() == 0 {
             return Err(AppError::not_found("The upload was cancelled"));
         }
-        let root = upload.stream(&mut reader, first, ended, memory).await?;
-        complete_inner(state, &id, &user.id, root).await
+        let (root, sha256) = upload.stream(&mut reader, first, ended, memory).await?;
+        complete_inner(state, &id, &user.id, root, Some(sha256), false).await
     }
     .await;
     if outcome.is_err() {
@@ -327,6 +330,8 @@ async fn abandon(state: &AppState, backend: &str, id: &str, session: Option<&str
 }
 
 struct Upload<'a> {
+    /// The backend checks part SHA-256s, so every part carries one.
+    bucket: bool,
     state: &'a AppState,
     owner_id: &'a str,
     id: &'a str,
@@ -338,16 +343,17 @@ struct Upload<'a> {
 }
 
 impl Upload<'_> {
-    /// Stores `first` and every following chunk; returns the root hash (§6).
+    /// Stores `first` and every following chunk; returns the root hash (§6) and the whole-file SHA-256.
     async fn stream(
         &self,
         reader: &mut PartReader<'_>,
         first: BytesMut,
         mut ended: bool,
         memory: OwnedSemaphorePermit,
-    ) -> AppResult<blake3::Hash> {
+    ) -> AppResult<(blake3::Hash, [u8; 32])> {
         let chunk_len = usize::try_from(self.chunk_size).map_err(AppError::internal)?;
         let mut root = blake3::Hasher::new();
+        let mut whole = Sha256::new();
         let mut buf = first;
         let mut memory = Some(memory);
         let mut index: u32 = 0;
@@ -359,12 +365,16 @@ impl Upload<'_> {
                     return Err(file_too_large(self.max_size));
                 }
                 let data = std::mem::take(&mut buf).freeze();
-                let (data, hash) = tokio::task::spawn_blocking(move || {
+                let bucket = self.bucket;
+                let (data, hash, part_sha256, hasher) = tokio::task::spawn_blocking(move || {
                     let hash = blake3_rayon(&data);
-                    (data, hash)
+                    whole.update(&data);
+                    let part_sha256 = bucket.then(|| sha256_of(&data));
+                    (data, hash, part_sha256, whole)
                 })
                 .await?;
-                self.store_chunk(index, total, data, &hash, new_total).await?;
+                whole = hasher;
+                self.store_chunk(index, total, data, &hash, part_sha256, new_total).await?;
                 drop(memory.take());
                 root.update(hash.as_bytes());
                 total = new_total;
@@ -379,11 +389,21 @@ impl Upload<'_> {
             ended = reader.at_end().await?;
         }
         drop(memory);
-        Ok(root.finalize())
+        let mut sha256 = [0u8; 32];
+        sha256.copy_from_slice(&whole.finalize());
+        Ok((root.finalize(), sha256))
     }
 
     /// Reserves quota for the grown size, stores the verified chunk and records it.
-    async fn store_chunk(&self, index: u32, offset: u64, data: Bytes, hash: &blake3::Hash, new_total: u64) -> AppResult<()> {
+    async fn store_chunk(
+        &self,
+        index: u32,
+        offset: u64,
+        data: Bytes,
+        hash: &blake3::Hash,
+        sha256: Option<[u8; 32]>,
+        new_total: u64,
+    ) -> AppResult<()> {
         let state = self.state;
         let new_size = i64::try_from(new_total).map_err(AppError::internal)?;
         let _lock = state.transfer.read_lock(self.id).await;
@@ -408,14 +428,16 @@ impl Upload<'_> {
             .await?;
         tx.commit().await?;
 
-        let part_id = state.storage.put_chunk(self.backend, self.id, self.session, index, offset, data).await?;
+        let part_id = state.storage.put_chunk(self.backend, self.id, self.session, index, offset, data, sha256).await?;
         sqlx::query(
-            "INSERT INTO upload_chunks (upload_id, idx, hash, part_id) VALUES (?, ?, ?, ?) \
-             ON CONFLICT (upload_id, idx) DO UPDATE SET hash = excluded.hash, part_id = excluded.part_id",
+            "INSERT INTO upload_chunks (upload_id, idx, hash, sha256, part_id) VALUES (?, ?, ?, ?, ?) \
+             ON CONFLICT (upload_id, idx) DO UPDATE SET hash = excluded.hash, sha256 = excluded.sha256, \
+             part_id = excluded.part_id",
         )
         .bind(self.id)
         .bind(i64::from(index))
         .bind(hash.to_hex().to_string())
+        .bind(sha256.map(hex::encode))
         .bind(part_id.as_deref())
         .execute(&state.db)
         .await?;

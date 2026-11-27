@@ -4,15 +4,15 @@ use std::collections::HashMap;
 
 use axum::extract::rejection::{JsonRejection, PathRejection};
 use axum::extract::{Path, State};
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode};
 use axum::routing::{get, patch, post};
 use axum::{Json, Router};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
 use super::probe::{self, TestResult};
-use super::{BackendRow, KINDS, Kind, Live, Storage, build, build_row, kind};
-use crate::auth::AdminUser;
+use super::{BackendRow, CorsApply, KINDS, Kind, Live, Storage, build, build_row, kind};
+use crate::auth::{AdminUser, public_base_url};
 use crate::error::{AppError, AppResult};
 use crate::state::AppState;
 
@@ -25,6 +25,7 @@ pub fn router() -> Router<AppState> {
         .route("/api/admin/storage/backends/{id}", patch(update).delete(remove))
         .route("/api/admin/storage/backends/{id}/default", post(make_default))
         .route("/api/admin/storage/backends/{id}/test", post(test_saved))
+        .route("/api/admin/storage/backends/{id}/cors", post(apply_cors))
         .route("/api/admin/storage/test", post(test_unsaved))
 }
 
@@ -285,6 +286,7 @@ async fn test_saved(
     State(state): State<AppState>,
     _admin: AdminUser,
     path: Result<Path<String>, PathRejection>,
+    headers: HeaderMap,
 ) -> AppResult<Json<TestResult>> {
     let Path(id) = path?;
     let row = find_row(&state, &id).await?;
@@ -298,13 +300,15 @@ async fn test_saved(
         Ok(config) => config,
         Err(err) => return Ok(Json(TestResult::failed("config", err))),
     };
-    Ok(Json(probe_config(kind, config, &state.storage).await))
+    let origin = public_base_url(&state, &headers);
+    Ok(Json(probe_config(kind, config, &state.storage, &origin).await))
 }
 
 /// Probe an unsaved configuration; `id` names an existing backend whose stored secrets fill omitted secret fields.
 async fn test_unsaved(
     State(state): State<AppState>,
     _admin: AdminUser,
+    headers: HeaderMap,
     payload: Result<Json<TestBody>, JsonRejection>,
 ) -> AppResult<Json<TestResult>> {
     let Json(body) = payload?;
@@ -323,15 +327,47 @@ async fn test_unsaved(
         Ok(config) => config,
         Err(err) => return Ok(Json(TestResult::failed("config", err))),
     };
-    Ok(Json(probe_config(kind, config, &state.storage).await))
+    let origin = public_base_url(&state, &headers);
+    Ok(Json(probe_config(kind, config, &state.storage, &origin).await))
 }
 
-async fn probe_config(kind: &'static Kind, config: Map<String, Value>, storage: &Storage) -> TestResult {
+async fn probe_config(kind: &'static Kind, config: Map<String, Value>, storage: &Storage, origin: &str) -> TestResult {
     let ctx = super::BuildCtx { probe: true, ..storage.ctx.clone() };
     match build(kind, config, ctx).await {
-        Ok(instance) => probe::run(instance).await,
+        Ok(instance) => probe::run(instance, origin).await,
         Err(err) => TestResult::failed("build", err),
     }
+}
+
+/// Adds a CORS rule for the public origin to the bucket of a saved backend, keeping every existing
+/// rule. `applied: false` carries the error and the rule to paste into the provider's dashboard.
+async fn apply_cors(
+    State(state): State<AppState>,
+    AdminUser(admin): AdminUser,
+    path: Result<Path<String>, PathRejection>,
+    headers: HeaderMap,
+) -> AppResult<Json<CorsApply>> {
+    let Path(id) = path?;
+    let row = find_row(&state, &id).await?;
+    let kind = kind::find(&row.kind).ok_or_else(|| unknown_kind(&row.kind))?;
+    let unavailable = |err: String| AppError::conflict("backend_unavailable", err);
+    let config = row
+        .config_map()
+        .and_then(|stored| kind::open_secrets(kind, &row.id, &stored, &state.storage.key))
+        .map_err(unavailable)?;
+    let instance = build(kind, config, state.storage.ctx.clone()).await.map_err(unavailable)?;
+    let origin = public_base_url(&state, &headers);
+    let result = instance.apply_cors(&origin).await.ok_or_else(|| {
+        AppError::conflict("cors_not_applicable", "This backend has no direct browser uploads, so it needs no CORS rule")
+    })?;
+    tracing::info!(
+        admin = %admin.username,
+        backend = %row.id,
+        origin = %origin,
+        applied = result.applied,
+        "storage backend CORS rule requested"
+    );
+    Ok(Json(result))
 }
 
 /// `BackendInfo` of the admin API.

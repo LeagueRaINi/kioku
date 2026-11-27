@@ -1,14 +1,43 @@
-//! BLAKE3 hasher for the browser (`wasm32-unknown-unknown`), exposed through a raw C ABI.
+//! BLAKE3 + SHA-256 hasher for the browser (`wasm32-unknown-unknown`), exposed through a raw C ABI.
 //!
-//! Exports: `memory`, `alloc(len) -> ptr`, `dealloc(ptr, len)`, `hash(ptr, len, out)`.
-//! Pointers are 32-bit offsets into linear memory.
+//! Exports:
+//! - `memory`
+//! - `alloc(len) -> ptr`, `dealloc(ptr, len)`
+//! - `hash(ptr, len, out)`: 32-byte BLAKE3 digest (root hash, chunk hash)
+//! - `hash2(ptr, len, out)`: 64 bytes = BLAKE3 ‖ SHA-256 of the same buffer, in one pass
+//! - `sha256_new() -> handle`, `sha256_update(handle, ptr, len)`, `sha256_finish(handle, out)`,
+//!   `sha256_free(handle)`: streaming SHA-256 (whole-file checksum). `finish` writes 32 bytes and
+//!   leaves the handle allocated (finishing again yields the digest of empty input); `free` releases it.
+//!
+//! Pointers and handles are 32-bit offsets into linear memory; 0 means failure / no handle.
 
+use sha2::{Digest, Sha256};
 use std::alloc::Layout;
 
 const ALIGN: usize = 16;
+/// `hash2` feeds both hashers block by block so each block is read while it is still in cache.
+const BLOCK: usize = 64 * 1024;
 
 fn layout(len: u32) -> Option<Layout> {
     Layout::from_size_align((len as usize).max(1), ALIGN).ok()
+}
+
+/// # Safety
+/// `[ptr, ptr + len)` must lie inside a live allocation (any pointer is fine when `len == 0`).
+unsafe fn input<'a>(ptr: u32, len: u32) -> &'a [u8] {
+    if len == 0 {
+        &[]
+    } else {
+        // SAFETY: guaranteed by the caller.
+        unsafe { std::slice::from_raw_parts(ptr as usize as *const u8, len as usize) }
+    }
+}
+
+/// # Safety
+/// `out` must point to `bytes.len()` writable bytes that do not overlap `bytes`.
+unsafe fn write_out(bytes: &[u8], out: u32) {
+    // SAFETY: guaranteed by the caller.
+    unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), out as usize as *mut u8, bytes.len()) }
 }
 
 /// Allocates `len` bytes in linear memory and returns the pointer (0 on failure).
@@ -36,15 +65,71 @@ pub extern "C" fn dealloc(ptr: u32, len: u32) {
 /// Writes the 32-byte BLAKE3 digest of `[ptr, ptr + len)` to `out`.
 #[unsafe(no_mangle)]
 pub extern "C" fn hash(ptr: u32, len: u32, out: u32) {
-    let input: &[u8] = if len == 0 {
-        &[]
-    } else {
-        // SAFETY: the caller guarantees `[ptr, ptr + len)` lies inside a live allocation.
-        unsafe { std::slice::from_raw_parts(ptr as usize as *const u8, len as usize) }
-    };
-    let digest = blake3::hash(input);
-    // SAFETY: the caller guarantees `out` points to 32 writable bytes not overlapping the input.
+    // SAFETY: the caller passes a live input range and 32 writable, non-overlapping output bytes.
     unsafe {
-        std::ptr::copy_nonoverlapping(digest.as_bytes().as_ptr(), out as usize as *mut u8, blake3::OUT_LEN);
+        let digest = blake3::hash(input(ptr, len));
+        write_out(digest.as_bytes(), out);
     }
+}
+
+/// Writes 64 bytes to `out`: the BLAKE3 digest of `[ptr, ptr + len)` followed by its SHA-256.
+#[unsafe(no_mangle)]
+pub extern "C" fn hash2(ptr: u32, len: u32, out: u32) {
+    // SAFETY: the caller passes a live input range.
+    let data = unsafe { input(ptr, len) };
+    let mut b3 = blake3::Hasher::new();
+    let mut sha = Sha256::new();
+    for block in data.chunks(BLOCK) {
+        b3.update(block);
+        sha.update(block);
+    }
+    let mut both = [0u8; 64];
+    both[..32].copy_from_slice(b3.finalize().as_bytes());
+    both[32..].copy_from_slice(&sha.finalize());
+    // SAFETY: the caller passes 64 writable output bytes that do not overlap the input.
+    unsafe { write_out(&both, out) }
+}
+
+/// Starts a streaming SHA-256; returns a handle (0 on allocation failure).
+#[unsafe(no_mangle)]
+pub extern "C" fn sha256_new() -> u32 {
+    Box::into_raw(Box::new(Some(Sha256::new()))) as usize as u32
+}
+
+/// Feeds `[ptr, ptr + len)` into the streaming SHA-256 `handle`.
+#[unsafe(no_mangle)]
+pub extern "C" fn sha256_update(handle: u32, ptr: u32, len: u32) {
+    if handle == 0 {
+        return;
+    }
+    // SAFETY: `handle` came from `sha256_new` and was not freed; the input range is live.
+    unsafe {
+        let state = &mut *(handle as usize as *mut Option<Sha256>);
+        state.get_or_insert_with(Sha256::new).update(input(ptr, len));
+    }
+}
+
+/// Writes the 32-byte SHA-256 of everything fed to `handle` to `out`. The handle stays allocated
+/// (and restarts empty); release it with `sha256_free`.
+#[unsafe(no_mangle)]
+pub extern "C" fn sha256_finish(handle: u32, out: u32) {
+    if handle == 0 {
+        return;
+    }
+    // SAFETY: `handle` came from `sha256_new` and was not freed; `out` has 32 writable bytes.
+    unsafe {
+        let state = &mut *(handle as usize as *mut Option<Sha256>);
+        let digest = state.take().unwrap_or_default().finalize();
+        write_out(&digest, out);
+    }
+}
+
+/// Releases a streaming SHA-256 handle.
+#[unsafe(no_mangle)]
+pub extern "C" fn sha256_free(handle: u32) {
+    if handle == 0 {
+        return;
+    }
+    // SAFETY: `handle` came from `sha256_new` (a leaked `Box<Option<Sha256>>`) and is freed once.
+    unsafe { drop(Box::from_raw(handle as usize as *mut Option<Sha256>)) }
 }

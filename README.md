@@ -10,7 +10,8 @@ The name is Japanese: 記憶 (*kioku*) means "memory". In the upload view, uploa
 
 - **One binary, one data directory.** SQLite database (WAL mode) and locally stored files live under one directory. No Node tooling, no CDN, no external services required.
 - **Chunked, resumable uploads** of files and folders (drag and drop or file picker), with pause, resume, retry and cancel. Interrupted uploads continue where they stopped.
-- **End-to-end integrity checks.** Every chunk is BLAKE3-hashed in the browser (WASM, in Web Workers) and re-hashed by the server before it is stored; the server compares a root hash on completion, then re-reads the stored file in the background and computes a `sha256sum`-compatible SHA-256.
+- **End-to-end integrity checks.** Every chunk is hashed in the browser (BLAKE3 and SHA-256 in WASM Web Workers). On local disk the server re-hashes each chunk before storing it, compares a root hash on completion and re-reads the stored file in the background; on R2/S3 the bucket verifies every part's SHA-256 and Kioku checks the parts and the object's checksum before accepting the file. Every file gets a `sha256sum`-compatible SHA-256.
+- **Direct-to-bucket uploads.** With R2/S3, browsers upload chunks straight to the bucket through presigned, checksum-bound part URLs, so file data does not pass through the server; if the bucket's CORS rule blocks this, uploads fall back to going through the server.
 - **Pluggable storage, managed in the UI.** Admin → Storage adds Cloudflare R2, S3-compatible buckets or extra local directories at runtime, tests the connection, and picks the default backend for new uploads. R2/S3 backends can let the bucket deliver downloads directly through short-lived signed links. Storage credentials are encrypted at rest with a master key that is not kept in the database.
 - **Accounts with admin approval**, roles (admin / user), per-user quotas, account disabling, password resets.
 - **Share links** for files and folders: optional password, expiry, download limit (file shares), folder browsing and ZIP download for recipients, no account needed.
@@ -36,6 +37,7 @@ The name is Japanese: 記憶 (*kioku*) means "memory". In the upload view, uploa
   - [Cloudflare R2](#cloudflare-r2)
   - [S3-compatible storage](#s3-compatible-storage)
   - [Direct downloads](#direct-downloads)
+  - [Direct uploads and CORS](#direct-uploads-and-cors)
   - [Extra local directory](#extra-local-directory)
 - [Uploads and integrity](#uploads-and-integrity)
 - [Share links](#share-links)
@@ -121,7 +123,7 @@ Set `KIOKU_ADMIN_PASSWORD` (8–256 characters) beforehand to choose the passwor
 3. **Upload.** In **Files**, use **Upload files**, **Upload folder**, or drop files and folders onto the file list. Folder structure is recreated on the server. The upload panel shows progress per file and per folder, and offers pause, resume, retry and cancel. A file shows the status *verifying* until the server has re-checked the stored copy, then *verified*.
 4. **Organize.** Create folders, rename, move (to another folder or the root), delete, search by name, switch between list and grid view, sort by name, size, modified date or status. Folders can be downloaded as ZIP.
 5. **Share.** **Share…** on a file or folder creates a link `/s/<token>` with an optional expiry (1 day, 7 days, 30 days, never, or custom), password, and download limit (files only). For file shares without a password, **Copy direct link** copies the raw link `/r/<token>/<file name>`. **Shares** lists your links and lets you revoke them.
-6. **Preview.** **Preview** opens images, video, audio and text/code files in a dialog. **Details** shows the size, the SHA-256 checksum and the BLAKE3 root hash, and offers **Verify again**, which re-runs the at-rest check.
+6. **Preview.** **Preview** opens images, video, audio and text/code files in a dialog. **Details** shows the size, the SHA-256 checksum, the BLAKE3 root hash and how the file was verified, and offers **Verify again** (local storage) or **Deep verify** (files verified by bucket checksums), see [Uploads and integrity](#uploads-and-integrity).
 7. **Storage (optional).** Under **Admin → Storage**, add R2, S3-compatible or extra local backends and choose the default for new uploads. See [Storage backends](#storage-backends).
 8. **ShareX (optional).** Under **Account → ShareX & upload tokens**, create an upload token and download the ShareX config. See [ShareX and upload tokens](#sharex-and-upload-tokens).
 
@@ -218,7 +220,7 @@ A **backend type** (kind) is implemented in Rust: `local`, `r2` and `s3` ship to
 
 - **Built-in backend** "Local disk" (id `local`) stores files in `<data-dir>/uploads` and `<data-dir>/blobs`. It always exists, cannot be deleted, and only its name can be changed.
 - **Add storage** shows a card per kind, then a form generated from the kind's field list (text, password-style secret, number, toggle, select), with required markers, placeholders, help texts and defaults. Values are validated on the server; unknown fields are rejected.
-- **Test connection** works both in the form (unsaved values) and on saved backends. It runs the same calls a real upload uses with a 4 KiB object under a random id: start upload, store a chunk, finish, read back whole and as a byte range, compare, delete. It reports the failing step with its error, or the total latency. The whole test is limited to 20 s.
+- **Test connection** works both in the form (unsaved values) and on saved backends. It runs the same calls a real upload uses with a 4 KiB object under a random id: start upload, store a chunk, finish, read back whole and as a byte range, compare, delete. For R2/S3 it also lists the uploaded part and checks the bucket's SHA-256 checksum of the object, and it checks the bucket's CORS rule for [direct uploads](#direct-uploads-and-cors). It reports the failing step with its error, or the total latency. The whole test is limited to 20 s (10 s more for the CORS check).
 - **Set as default** chooses the backend for **new** uploads. Only an enabled backend whose status is *ok* can be the default; the default cannot be disabled or deleted.
 - **Files stay on the backend they were uploaded to.** Every file and upload records its backend id and is always read from there. Changing the default only affects new uploads. Nothing is ever moved between backends.
 - **Edit** changes the name, the connection settings or the enabled state; the live backend is rebuilt and swapped. Secret fields are never sent back to the browser: leave them empty to keep the stored value. Changing the connection settings of a backend that already holds files is allowed (e.g. key rotation), but the server does not copy data, so the new settings must reach the same objects.
@@ -232,8 +234,8 @@ A **backend type** (kind) is implemented in Rust: `local`, `r2` and `s3` ship to
 | Kind | Label in the UI | Fields (key: meaning) |
 |---|---|---|
 | `local` | Local directory | `path` (required): absolute path on the server; created if missing. Uploads and finished files live in its `uploads/` and `blobs/` subdirectories, which must be on the same volume. |
-| `r2` | Cloudflare R2 | `account_id` (required), `bucket` (required), `access_key_id` (required), `secret_access_key` (secret, required), `jurisdiction` (`default` \| `eu` \| `fedramp`, default `default`), `prefix` (optional), `direct_downloads` (default on), `direct_link_ttl` (seconds, default `300`, 60–86400) |
-| `s3` | S3-compatible | `endpoint` (required, `http://` or `https://` URL without the bucket), `region` (default `us-east-1`), `bucket` (required), `access_key_id` (required), `secret_access_key` (secret, required), `prefix` (optional), `path_style` (default on), `direct_downloads` (default on), `direct_link_ttl` (seconds, default `300`, 60–86400) |
+| `r2` | Cloudflare R2 | `account_id` (required), `bucket` (required), `access_key_id` (required), `secret_access_key` (secret, required), `jurisdiction` (`default` \| `eu` \| `fedramp`, default `default`), `prefix` (optional), `direct_uploads` (default on), `direct_downloads` (default on), `direct_link_ttl` (seconds, default `300`, 60–86400) |
+| `s3` | S3-compatible | `endpoint` (required, `http://` or `https://` URL without the bucket), `region` (default `us-east-1`), `bucket` (required), `access_key_id` (required), `secret_access_key` (secret, required), `prefix` (optional), `path_style` (default on), `direct_uploads` (default on), `direct_downloads` (default on), `direct_link_ttl` (seconds, default `300`, 60–86400) |
 
 Object keys in R2/S3 buckets are `<prefix><file id>`. Uploads use the multipart API with one part per chunk; parts can arrive out of order and concurrently, and the multipart session survives server restarts. Unfinished multipart uploads are aborted when an upload is cancelled or purged as abandoned.
 
@@ -296,9 +298,37 @@ Things to know:
 
 - A signed link that was handed out stays valid until it expires (default 5 minutes, at most 24 hours), even if the share is revoked or expires, or the account is disabled in the meantime. Deleting the file removes the object, which ends its links as well.
 - Clients fetch from the bucket endpoint itself: `https://<account_id>.r2.cloudflarestorage.com` (or the jurisdiction variant) for R2, the configured endpoint for S3. Turn direct downloads off for an S3 endpoint that only the server can reach, e.g. an `http://` address on a private network.
-- The app's Content-Security-Policy lists the origins of these buckets in `img-src` and `media-src`, so previews can load from them. The web interface only follows the redirects with plain links and `<img>`/`<video>`/`<audio>` elements, so no CORS configuration is needed on the bucket.
+- The app's Content-Security-Policy lists the origins of these buckets in `img-src` and `media-src` (and `connect-src`, used by [direct uploads](#direct-uploads-and-cors)), so previews can load from them. The web interface only follows the redirects with plain links and `<img>`/`<video>`/`<audio>` elements, so downloads need no CORS configuration on the bucket.
 - **Test connection** does not exercise direct links, since they are signed without contacting the bucket.
 - Download traffic of these files no longer passes through Kioku or the reverse proxy in front of it.
+
+### Direct uploads and CORS
+
+R2 and S3-compatible backends have one more field:
+
+| Field (key) | Default | Meaning |
+|---|---|---|
+| Let browsers upload straight to the bucket (`direct_uploads`) | on | Needs a CORS rule on the bucket; Test connection checks it and Apply CORS rule can set it. |
+
+With it on, the browser sends each chunk directly to the bucket with a presigned `UploadPart` URL instead of through Kioku (see [Uploads and integrity](#uploads-and-integrity)). Off, or when the browser is blocked, chunks are relayed through the server as with local storage. Either way the bucket checks every part's SHA-256.
+
+A browser on Kioku's page may only send these requests to the bucket's origin if the bucket's CORS configuration allows it: the page's origin, the `PUT` method, the request headers `content-type` and `x-amz-checksum-sha256`, and `ETag` as an exposed response header (the browser has to read each part's `ETag`). The bucket origin is also added to the app's `connect-src`.
+
+- **CORS check.** **Test connection** sends the bucket a CORS preflight for a part upload, from the public origin (the **Public URL** setting, or the address of the request), and shows the result: *CORS allows direct browser uploads*, *CORS rule missing* (with the reason: origin, method or headers not allowed), or *CORS could not be checked*. The preflight cannot see whether `ETag` is exposed; the browser fallback below covers that. In the API this is the `cors` (`ok` \| `missing` \| `unknown` \| `not_applicable`) and `cors_detail` fields of the test result.
+- **Apply CORS rule.** The backend panel's **Apply CORS rule** button (`POST /api/admin/storage/backends/{id}/cors`) reads the bucket's CORS configuration, adds a rule for the public origin unless an existing rule already allows uploads from it, and writes the configuration back with every existing rule kept. If the credentials may not change the bucket's CORS configuration, the panel shows the error and the rule as JSON to paste into *Cloudflare dashboard → R2 → bucket → Settings → CORS policy*. An R2 API token with *Object Read & Write* permission usually cannot change CORS settings, so pasting the rule in the dashboard is the common route for R2.
+- **Browser fallback.** If the first direct `PUT` to a bucket origin fails at the network level (the browser blocked it), or a successful `PUT` comes back without a readable `ETag`, the browser sends that chunk and all further chunks for that bucket origin through the server for the rest of the page session, and shows one notice per origin: "Direct uploads to the bucket are blocked (CORS) — uploading through the server. An admin can fix this under Storage." Relayed uploads work, but cost server traffic and are subject to the reverse proxy's body limit.
+
+The rule Kioku adds, with the public origin filled in (the Cloudflare dashboard's CORS policy is a JSON list of such rules):
+
+```json
+{
+  "AllowedOrigins": ["https://files.example.com"],
+  "AllowedMethods": ["PUT", "GET", "HEAD"],
+  "AllowedHeaders": ["content-type", "x-amz-checksum-sha256", "x-amz-sdk-checksum-algorithm", "x-amz-content-sha256"],
+  "ExposeHeaders": ["ETag"],
+  "MaxAgeSeconds": 3600
+}
+```
 
 ### Extra local directory
 
@@ -320,17 +350,45 @@ Then add a *Local directory* backend with the path `/srv/kioku-disk2`.
 
 ## Uploads and integrity
 
-Uploads are split into fixed-size chunks that are hashed in the browser, re-hashed by the server before they are stored, tied together by a root hash, and finally re-read from storage once more. Uploads through the ShareX endpoint are chunked and hashed by the server alone; see [Upload endpoint](#upload-endpoint).
+Every upload is split into fixed-size chunks. The uploader hashes each chunk; the hashes are tied together by a root hash; and before a file counts as `verified`, either Kioku re-reads it (local storage) or the bucket's own SHA-256 checksums vouch for it (R2/S3). Uploads through the ShareX endpoint are chunked and hashed by the server instead; see [Upload endpoint](#upload-endpoint).
+
+| | Local disk | R2 / S3-compatible |
+|---|---|---|
+| Chunk transport | Browser → Kioku → disk | Browser → bucket with presigned part URLs ([direct uploads](#direct-uploads-and-cors)); through Kioku when direct uploads are off, blocked by CORS, or for ShareX |
+| In transit | Kioku checks length and BLAKE3 before storing | The bucket accepts a part only with the signed length and SHA-256; relayed parts are also checked by Kioku first |
+| Completion | Root hash compared | Root hash compared, parts listed and checked, object checksum compared |
+| After completion | Background read-back, then `verified` or `corrupt` | `verified` immediately, no read-back |
+| Whole-file SHA-256 | Computed by the read-back (must equal the uploader's, if sent) | Computed by the uploader's browser (by the server for ShareX) |
+| On demand | **Verify again**: another read-back | **Deep verify**: one full read-back from the bucket |
+
+### Chunks and hashes
 
 - **Chunk size.** On `POST /api/uploads` the server picks the chunk size: the *Upload chunk size* setting (default 8 MiB), doubled until the file needs at most 10,000 chunks (the S3/R2 multipart part limit). If that would exceed 64 MiB the upload is refused (`413 file_too_large`), which caps a single file at 10,000 × 64 MiB = 625 GiB. Every chunk has exactly the chunk size except the last; a zero-byte file has no chunks.
-- **Chunk hash.** BLAKE3 (32-byte output) of the chunk, as lowercase hex. The browser computes it in a pool of 2–4 Web Workers running the WASM hasher from `crates/hasher` and sends it in the `X-Chunk-Hash` header of `PUT /api/uploads/{id}/chunks/{index}`.
-- **In transit.** The server buffers the chunk in memory, checks its length (`400 invalid_chunk`) and its BLAKE3 hash (`422 chunk_hash_mismatch`) **before anything reaches storage**. Memory for buffered chunks is bounded to 512 MiB across all uploads; a request that cannot get memory within 60 s gets `503 server_busy`. Each user may have 8 chunk requests in flight (more get `429`, which the client retries), and a chunk body that stalls for 30 s is dropped (`408 chunk_timeout`).
-- **Root hash.** BLAKE3 over the concatenation of the raw 32-byte chunk digests in index order (BLAKE3 of empty input for zero chunks). On `POST /api/uploads/{id}/complete` the server derives it from the chunk hashes it recorded and compares it with the browser's (`422 root_hash_mismatch`); missing chunks give `409 incomplete_upload`. The completed file starts with status `verifying`. If the name is already taken in the target folder, it is stored as `name (1).ext`, `name (2).ext`, …
-- **At rest.** A background pass reads the stored object back from its backend, recomputes the chunk hashes and the root hash, compares it with the recorded root hash, and computes the whole-file **SHA-256** in the same pass. The file becomes `verified` or `corrupt`. Two passes run at a time. A pass that fails with an error (for example an unreachable backend) is retried after 5 s, 30 s and 120 s; after that the file stays `verifying` and is picked up again by **Verify again** or at the next start, when all files still `verifying` are re-queued.
-- **Effects of the status.** Owners and admins cannot download a `corrupt` file (`409 file_corrupt`) and folder ZIPs skip it. Share links serve only `verified` files.
-- **Resume.** The browser remembers the upload id for each file (by target folder, relative path, size and modification time) in `localStorage` for 7 days. When the same file is added again, for example after a reload or a network failure, it asks the server which chunks it already holds (`GET /api/uploads/{id}` → `received`) and sends only the missing ones; chunks already on the server are only hashed locally, because the root hash needs every digest. The server keeps an unfinished upload until it has made no progress for *Abandoned upload expiry* hours (default 48). Failed requests are retried with exponential backoff.
+- **Chunk hashes.** For each chunk the browser computes BLAKE3 and SHA-256 in one pass, in a pool of 2–4 Web Workers running the WASM hasher from `crates/hasher`. BLAKE3 feeds the root hash; SHA-256 is what the bucket verifies.
+- **Root hash.** BLAKE3 over the concatenation of the raw 32-byte chunk digests in index order (BLAKE3 of empty input for zero chunks). On `POST /api/uploads/{id}/complete` the server derives it from the chunk hashes it recorded and compares it with the browser's (`422 root_hash_mismatch`); missing chunks give `409 incomplete_upload`. If the name is already taken in the target folder, the file is stored as `name (1).ext`, `name (2).ext`, …
+- **Whole-file SHA-256.** While the chunks upload, a separate worker streams the whole file once through a streaming SHA-256 and sends the result with `complete` (`sha256`). It is the `sha256sum`-compatible checksum shown in the file details and on share pages.
+- **Resume.** The browser remembers the upload id for each file (by target folder, relative path, size and modification time) in `localStorage` for 7 days. When the same file is added again, for example after a reload or a network failure, it asks the server which chunks it already holds (`GET /api/uploads/{id}` → `received`) and sends only the missing ones; chunks already on the server are only hashed locally, because the root hash needs every digest, and the whole-file SHA-256 is computed again. The server keeps an unfinished upload until it has made no progress for *Abandoned upload expiry* hours (default 48). Failed requests are retried with exponential backoff.
 
-The SHA-256 is shown in the file details and on share pages, so recipients can check a download with `sha256sum`.
+### Local storage: relay and read-back
+
+- **In transit.** The browser sends each chunk to `PUT /api/uploads/{id}/chunks/{index}` with its BLAKE3 in `X-Chunk-Hash` (and its SHA-256 in `X-Chunk-Sha256`). The server buffers the chunk in memory, checks its length (`400 invalid_chunk`) and its BLAKE3 hash (`422 chunk_hash_mismatch`) **before anything reaches storage**. Memory for buffered chunks is bounded to 512 MiB across all uploads; a request that cannot get memory within 60 s gets `503 server_busy`. Each user may have 8 chunk requests in flight (more get `429`, which the client retries), and a chunk body that stalls for 30 s is dropped (`408 chunk_timeout`).
+- **At rest.** After completion the file has status `verifying`, and a background pass reads the stored file back, recomputes the chunk hashes, the root hash and the whole-file SHA-256, and compares them with the recorded root hash and the SHA-256 the uploader sent. The file becomes `verified` (verification method `read_back`) or `corrupt`. Two passes run at a time. A pass that fails with an error (for example an unreachable disk) is retried after 5 s, 30 s and 120 s; after that the file stays `verifying` and is picked up again by **Verify again** or at the next start, when files still `verifying` are re-queued.
+
+### R2 and S3: direct to the bucket
+
+- **Direct parts.** When the upload reports `direct: true`, the browser asks `POST /api/uploads/{id}/chunks/{index}/presign` with the chunk's BLAKE3 and SHA-256. Kioku records both and returns a presigned `UploadPart` URL, valid for one hour, whose signature covers `Content-Length` and `x-amz-checksum-sha256`: the bucket accepts exactly that many bytes with exactly that SHA-256. The browser `PUT`s the chunk there with the returned headers, reads the part's `ETag` from the answer and reports it with `POST …/chunks/{index}/commit`; only then does the chunk count as received. A part the bucket rejects for its content is re-read, re-hashed and sent again; an expired or refused signature is presigned again. Presigning is limited to 64 requests per second per user.
+- **Relayed parts.** Chunks sent through Kioku (direct uploads off, the CORS fallback, ShareX) are checked as on local storage; Kioku computes the part's SHA-256 (and rejects the chunk if it differs from `X-Chunk-Sha256`) and sends the part to the bucket with that checksum, which the bucket verifies again. One upload may mix direct and relayed parts.
+- **Completion.** `complete` must carry the whole-file `sha256` (`400 missing_sha256`; `400 invalid_sha256` when it is not 64 hex characters). After the root-hash check Kioku lists the parts in the bucket (`ListParts`): every part must be present, have exactly the expected size, carry the `ETag` that was committed, and, where the bucket reports one, the recorded SHA-256. Parts that fail are marked as not received and the request answers `409 incomplete_upload` with their number, so the browser sends them again. Then it completes the multipart upload with every part's SHA-256 and compares the object's size and checksum, as reported by the completion or by `HeadObject`:
+  - a composite checksum `base64-N` must equal the SHA-256 over the concatenated part SHA-256 digests, with `N` the number of parts;
+  - a full-object SHA-256 (no `-N` suffix), which some buckets report instead, is accepted when it equals the uploader's whole-file SHA-256 (or that composite);
+  - a zero-byte file is a single plain upload whose checksum is the SHA-256 of empty input.
+
+  On a mismatch the object is deleted, the upload is dropped and the request fails with `422 checksum_mismatch`. On success the file is `verified` right away (verification method `bucket_checksum`, `sha256` as sent by the uploader) and is never read back automatically. If the bucket reports no checksum at all, or the object's checksum cannot be read, Kioku falls back to the background read-back described above.
+- **Deep verify.** For files verified by bucket checksums, the file details say "Verified by the bucket's checksums on upload", the SHA-256 is marked "(computed by the uploader)", and the action is called **Deep verify**. After a confirmation, `POST /api/files/{id}/verify` downloads the whole object once from the bucket to the server and recomputes the BLAKE3 root hash and the SHA-256; both must match, otherwise the file becomes `corrupt`. On success it reads "Verified by re-reading the stored file" (`read_back`). While the pass runs the file is `verifying`, so share links answer `409 file_not_verified` until it finishes; if the server restarts in between, the file returns to `verified`.
+
+### Status
+
+Owners and admins cannot download a `corrupt` file (`409 file_corrupt`) and folder ZIPs skip it. Share links serve only `verified` files. The browser polls `GET /api/files/{id}` until a `verifying` file is `verified` or `corrupt`.
 
 ```mermaid
 sequenceDiagram
@@ -338,26 +396,40 @@ sequenceDiagram
     participant B as Browser
     participant W as Hash workers (WASM)
     participant S as Kioku server
-    participant St as Storage backend
+    participant St as Storage (disk or bucket)
     B->>S: POST /api/uploads (path, size)
     S->>St: begin_upload
-    S-->>B: 201 upload id, chunk_size, chunk_count, received
-    loop every chunk the server does not have yet
+    S-->>B: 201 upload id, chunk_size, received, direct, bucket_checksums
+    Note over B,W: a worker streams the whole file into SHA-256 meanwhile
+    loop every chunk not received yet
         B->>W: chunk bytes
-        W-->>B: BLAKE3 digest
-        B->>S: PUT /api/uploads/{id}/chunks/{index} + X-Chunk-Hash
-        S->>S: check length and BLAKE3, reject on mismatch
-        S->>St: put_chunk
-        S-->>B: 204 No Content
+        W-->>B: BLAKE3 and SHA-256
+        alt direct upload to R2 or S3
+            B->>S: POST /api/uploads/{id}/chunks/{index}/presign (blake3, sha256)
+            S-->>B: presigned UploadPart URL and headers
+            B->>St: PUT part with signed length and x-amz-checksum-sha256
+            St-->>B: 200 and ETag after checking the SHA-256
+            B->>S: POST /api/uploads/{id}/chunks/{index}/commit (etag)
+        else relay through Kioku
+            B->>S: PUT /api/uploads/{id}/chunks/{index} + X-Chunk-Hash
+            S->>S: check length and BLAKE3, compute part SHA-256 for buckets
+            S->>St: put_chunk
+            S-->>B: 204 No Content
+        end
     end
-    B->>S: POST /api/uploads/{id}/complete (root_hash)
-    S->>S: derive root hash from stored chunk hashes and compare
-    S->>St: finish_upload
-    S-->>B: 200 file, status verifying
-    Note over S,St: background at-rest pass
-    S->>St: read the stored object
-    S->>S: chunk hashes, root hash, SHA-256
-    B->>S: GET /api/files/{id} until verified or corrupt
+    B->>S: POST /api/uploads/{id}/complete (root_hash, sha256)
+    S->>S: derive root hash from recorded chunk hashes and compare
+    alt R2 or S3
+        S->>St: ListParts, check sizes, ETags and part checksums
+        S->>St: CompleteMultipartUpload with part checksums
+        S->>St: HeadObject, compare size and checksum
+        S-->>B: 200 file, status verified
+    else local disk
+        S->>St: finish_upload
+        S-->>B: 200 file, status verifying
+        S->>St: background read-back with BLAKE3 and SHA-256
+        B->>S: GET /api/files/{id} until verified or corrupt
+    end
 ```
 
 ## Share links
@@ -441,7 +513,7 @@ Response `201 Created` (abridged; `file` is the complete File object, as in the 
 
 What happens on the server:
 
-- **Storage and integrity.** The client sends no hashes, so the server cuts the incoming stream into chunks of the *Upload chunk size* (with a `Content-Length` the size is chosen as for browser uploads), BLAKE3-hashes each chunk, and stores it on the default backend under the same memory budget as browser uploads, without buffering the whole file. Completion works exactly like a browser upload: root hash from the chunk hashes, status `verifying`, at-rest verification with SHA-256. The in-transit comparison with a client-side hash does not exist for this endpoint; use HTTPS.
+- **Storage and integrity.** The client sends no hashes, so the server cuts the incoming stream into chunks of the *Upload chunk size* (with a `Content-Length` the size is chosen as for browser uploads), BLAKE3-hashes each chunk (on R2/S3 also its SHA-256), computes the whole-file SHA-256 while streaming, and stores the chunks on the default backend under the same memory budget as browser uploads, without buffering the whole file. Completion works like a browser upload: on local storage the file is `verifying` until the read-back; on R2/S3 the parts and the object checksum are checked and the file is `verified` right away. The in-transit comparison with a client-side hash does not exist for this endpoint; use HTTPS.
 - **Limits.** *Maximum file size* and the user's quota are checked up front from `Content-Length` (when present) and again as bytes arrive; a file may have at most 10,000 chunks. Each upload occupies one of the user's 8 concurrent upload slots.
 - **Name and folder.** The file name is the last path component of the part's file name, with control characters removed and shortened to 255 characters (keeping an extension of up to 16 characters); without a usable name it becomes `upload-<file id>`. Names already taken in the target folder get the usual ` (1)` suffix. The MIME type is derived from the name.
 - **Link.** The server creates a share without password and without download limit, with the token's link expiry. Public shares must be enabled. If the share cannot be created, the uploaded file is deleted again.
@@ -578,11 +650,13 @@ Behind a reverse proxy, `/manifest.webmanifest`, `/sw.js` and `/share-target` mu
   | Registration | IP | 10 | 1 every 30 s |
   | Share unlock | share token + IP | 10 | 1 every 30 s |
   | Chunk uploads and ShareX uploads | user | 8 concurrent requests | – |
+  | Presigning direct upload parts | user | 64 | 64 per second |
 
 - **Secrets at rest.** Storage credentials are encrypted with the master key (see [Master key](#master-key)) and are never returned by the API: the admin API reports only which secret fields are set. Back up and protect the master key separately from the database.
 - **Link previews.** The card of a share page shows anyone who has the link (people and crawlers) the rendered embed text, by default the file or folder name, size and owner's username; the share page itself shows that to visitors anyway. Password-protected shares expose no file names, owner names or media in their previews, and download-limited shares expose no media. The tags never depend on cookies, and all values are HTML-escaped. `GET /api/oembed` is public and answers only for valid shares without a password whose author line is non-empty.
 - **User content isolation.** Downloads served by Kioku carry `Content-Security-Policy: sandbox; default-src 'none'; style-src 'unsafe-inline'` and `X-Content-Type-Options: nosniff`, and are sent as `Content-Disposition: attachment` unless an inline view of an image, video or audio file was requested. An uploaded HTML or SVG file therefore cannot run script in the application's origin. Downloads redirected to a bucket ([Direct downloads](#direct-downloads)) are served from the bucket's own origin, with the content type and disposition fixed by the signed URL (inline only for image, video and audio). MIME types are derived from the file name on the server, never taken from the client. Text previews are HTML-escaped and syntax-highlighted on the server.
-- **Application headers.** The app, its assets and the service worker are served with `Content-Security-Policy: default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'; img-src 'self' data: blob:; media-src 'self' blob:; style-src 'self' 'unsafe-inline'; manifest-src 'self'; frame-ancestors 'none'`, where `img-src` and `media-src` additionally list the origins of R2/S3 backends with direct downloads on. Every response carries `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer` (the ShareX deletion confirmation page uses `same-origin`) and `X-Frame-Options: DENY`. The frontend builds the DOM through text nodes and loads scripts, styles and data only from its own origin; images and media may come from those buckets. `POST /share-target` lies outside `/api/`, needs no sign-in and ignores its body; only the service worker reads shared content, inside the browser.
+- **Application headers.** The app, its assets and the service worker are served with `Content-Security-Policy: default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'; connect-src 'self'; img-src 'self' data: blob:; media-src 'self' blob:; style-src 'self' 'unsafe-inline'; manifest-src 'self'; frame-ancestors 'none'`, where `connect-src`, `img-src` and `media-src` additionally list the origins of R2/S3 backends with direct uploads or direct downloads on. Every response carries `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer` (the ShareX deletion confirmation page uses `same-origin`) and `X-Frame-Options: DENY`. The frontend builds the DOM through text nodes and loads scripts, styles and data only from its own origin; images and media may come from those buckets, and upload parts go to them. `POST /share-target` lies outside `/api/`, needs no sign-in and ignores its body; only the service worker reads shared content, inside the browser.
+- **Direct uploads.** A presigned part URL lets its holder write exactly one part of one upload session, with exactly the signed length and SHA-256, for one hour; it cannot read or list the bucket. Presign and commit require the uploading user's session, and a part only counts once Kioku has listed it in the bucket with the expected size and `ETag` at completion.
 - **Storage object ids** are server-generated (UUID v7 as 32 hex characters); nothing client-supplied becomes a file path or object key.
 - **Out of scope.** Kioku speaks plain HTTP. TLS, HTTP-level access restrictions and DDoS protection belong in a reverse proxy or CDN in front of it. There is no virus scanning and no end-to-end encryption: files are stored as uploaded, and the server (and the storage provider) can read them.
 
@@ -599,6 +673,7 @@ Put Kioku behind a TLS-terminating reverse proxy (nginx, Caddy, Traefik, Cloudfl
 - ShareX and other `POST /api/sharex/upload` requests send the **whole file in one request body**, so the proxy's body limit (and Cloudflare's 100 MB limit) is the largest file they can upload. The response is sent after the upload is stored and verified (or after at most 20 s of waiting), so allow for that in proxy timeouts.
 - Set `X-Forwarded-Proto` (with trusted proxy hops) or the **Public URL** setting, so links returned to ShareX use the public scheme and host.
 - Files on R2/S3 backends with [direct downloads](#direct-downloads) on are downloaded from the bucket; only the redirect passes through the proxy.
+- With [direct uploads](#direct-uploads-and-cors), browser uploads to R2/S3 go to the bucket, so the proxy only carries the small presign, commit and complete requests; relayed uploads (CORS fallback, direct uploads off) are subject to the body limit above.
 
 Example nginx server block:
 
@@ -659,11 +734,11 @@ or `cargo build --release` and restart the binary. Database migrations from `mig
 ## Architecture
 
 ```text
-browser SPA (web/)  ── JSON API + chunk PUTs ──►  axum router (src/)  ──►  SQLite (sqlx, WAL)
-  views, upload engine, WASM BLAKE3 workers         auth · files · upload · shares · admin · storage
-                                                                     │
-                                                                     ▼
-                                               Storage registry: local disk │ R2 │ S3-compatible
+browser SPA (web/)  ── JSON API + relayed chunk PUTs ──►  axum router (src/)  ──►  SQLite (sqlx, WAL)
+  views, upload engine, WASM BLAKE3/SHA-256                auth · files · upload · shares · admin · storage
+        │                                                                    │
+        │ presigned part PUTs (R2/S3 direct uploads)                         ▼
+        └──────────────────────────────────────────────►  Storage registry: local disk │ R2 │ S3-compatible
 ```
 
 All `/api/*` routers, the raw links `/r/{token}` and `/r/{token}/{filename}`, and the PWA routes `/manifest.webmanifest`, `/sw.js` and `POST /share-target` are merged into one axum `Router`; every other `GET` falls back to `web/index.html` (history routing), and `/assets/*` serves the embedded files. A global middleware (`web::guard`) performs the `Origin` check and adds the security headers; the app's CSP is computed per response because it includes the direct-download bucket origins.
@@ -687,9 +762,9 @@ All `/api/*` routers, the raw links `/r/{token}` and `/r/{token}/{filename}`, an
 | `auth/` | `extract.rs` (`AuthUser`, `AdminUser`, `ClientIp`), `handlers.rs` (register, login, logout, me, password), `api_tokens.rs` (upload token management, `TokenUser` bearer extractor, `public_base_url`), `password.rs` (Argon2id), `session.rs` (cookies, session purge), `limiter.rs` (governor rate limits). |
 | `admin/` | Dashboard statistics, user management, settings endpoints. |
 | `files/` | `mod.rs` (listing, search, folders, file metadata, moves, deletes, admin file list), `serve.rs` (downloads with Range/ETag, or a redirect to a direct download URL; `head_file` for `HEAD` requests), `preview.rs` (syntect highlighting, theme CSS). |
-| `upload/` | `mod.rs` (upload sessions, chunk receipt and hashing, completion, quota, purge of abandoned uploads), `sharex.rs` (`POST /api/sharex/upload`: server-side chunking and hashing of multipart uploads), `verify.rs` (at-rest verification and SHA-256). |
+| `upload/` | `mod.rs` (upload sessions, relayed chunk receipt and hashing, completion, quota, purge of abandoned uploads), `direct.rs` (presign/commit of direct bucket parts; `ListParts`, size, `ETag` and checksum checks at completion), `sharex.rs` (`POST /api/sharex/upload`: server-side chunking and hashing of multipart uploads), `verify.rs` (read-back verification and SHA-256, also for deep verify). |
 | `shares/` | `mod.rs` (share management, upload shares with deletion tokens, owner folder ZIP), `public.rs` (public share endpoints, raw links, unlock cookie, download counting), `sharex.rs` (deletion confirmation pages), `unfurl.rs` (link-preview data for `/s/<token>`: text, media, color), `embed.rs` (embed templates and placeholders, `/api/embed-settings`, live-preview rendering, `/api/oembed`). |
-| `storage/` | `mod.rs` (`Storage` registry, `Backend` trait, `BuildCtx`, `DirectOpts`), `kind.rs` (`Kind`, `Field`, `FieldKind`, `KINDS`, validation, secret masking and encryption), `api.rs` (admin API), `probe.rs` (connection test), `local.rs`, `s3.rs` (R2 + S3, presigned direct download URLs). |
+| `storage/` | `mod.rs` (`Storage` registry, `Backend` trait, `BuildCtx`, `DirectOpts`, `PresignedPart`, `PartInfo`, `FinishedPart`, `ObjectChecksum`), `kind.rs` (`Kind`, `Field`, `FieldKind`, `KINDS`, validation, secret masking and encryption), `api.rs` (admin API, Apply CORS rule), `probe.rs` (connection test incl. checksum and CORS checks), `cors.rs` (bucket CORS rule, preflight evaluation), `wire.rs` (base64 and S3 XML for the calls object_store lacks), `local.rs`, `s3.rs` (R2 + S3: SHA-256 checksummed multipart uploads, presigned part and download URLs, `ListParts`, `HeadObject`, CORS). |
 
 </details>
 
@@ -706,14 +781,16 @@ All `/api/*` routers, the raw links `/r/{token}` and `/r/{token}/{filename}`, an
 | `web/assets/js/dom.js`, `format.js`, `icons.js`, `theme*.js`, `effects.js` | DOM builder (text nodes only), formatting, icons, light/dark theme, pointer effects. |
 | `web/assets/js/components/` | Dialogs, menus, toasts, windowed list, preview dialog, share dialog, folder picker, app shell, background, `api-tokens.js` (upload tokens, `.sxcu` and `curl` generation), `embed-settings.js` (Link embeds card with live preview). |
 | `web/assets/js/views/` | One module per page: files, shares, account, login, register, public share, admin dashboard/users/files/shares/storage/settings. |
-| `web/assets/js/upload/` | `engine.js` (upload queue, retries, resume), `hash-pool.js` + `hash-worker.js` (WASM BLAKE3 workers), `sources.js` (file inputs, drag and drop), `panel.js` (upload panel), `network.js` (canvas view of uploads as a network of neurons that light up when verified). |
+| `web/assets/js/upload/` | `engine.js` (upload queue, direct and relayed chunks, CORS fallback, retries, resume), `hash-pool.js` + `hash-worker.js` (WASM BLAKE3 + SHA-256 workers), `sha256-worker.js` (streaming whole-file SHA-256), `sources.js` (file inputs, drag and drop), `panel.js` (upload panel), `network.js` (canvas view of uploads as a network of neurons that light up when verified). |
+| `web/assets/js/verify.js` | Wording and confirmation for **Verify again** / **Deep verify** and the verification method. |
 | `web/assets/css/` | Stylesheets. |
 | `web/assets/img/` | `favicon.svg`; `icons/` with the PWA and Apple touch icons; `og/video-poster.png` (poster for video embeds). |
 | `web/assets/wasm/hasher.wasm` | Built from `crates/hasher` (checked in). |
-| `crates/hasher` | `kioku-hasher`: `cdylib` for `wasm32-unknown-unknown` exporting `memory`, `alloc`, `dealloc`, `hash`; depends only on `blake3`. |
+| `crates/hasher` | `kioku-hasher`: `cdylib` for `wasm32-unknown-unknown` exporting `memory`, `alloc`, `dealloc`, `hash` (BLAKE3), `hash2` (BLAKE3 followed by SHA-256, 64 bytes) and a streaming SHA-256 (`sha256_new`, `sha256_update`, `sha256_finish`, `sha256_free`); depends on `blake3` and `sha2`. |
 | `migrations/0001_init.sql` | Database schema. |
 | `migrations/0002_api_tokens.sql` | `api_tokens` table; `shares.delete_token_hash` for ShareX deletion links. |
 | `migrations/0003_embed_settings.sql` | `embed_settings` table: per-user embed templates, color and image-only flag. |
+| `migrations/0004_direct_uploads.sql` | `uploads.sha256` (uploader's whole-file SHA-256), `upload_chunks.sha256` (part SHA-256), `files.verify_method` (`read_back` \| `bucket_checksum`). |
 
 </details>
 
@@ -727,22 +804,31 @@ A backend type is one module implementing `Backend`, one `Kind` descriptor, and 
    #[async_trait::async_trait]
    pub trait Backend: Send + Sync + 'static {
        async fn begin_upload(&self, id: &str, size: u64) -> AppResult<Option<String>>;
-       async fn put_chunk(&self, id: &str, session: Option<&str>, index: u32, offset: u64, data: Bytes) -> AppResult<Option<String>>;
-       async fn finish_upload(&self, id: &str, session: Option<&str>, parts: Vec<Option<String>>) -> AppResult<()>;
+       async fn put_chunk(&self, id: &str, session: Option<&str>, index: u32, offset: u64, data: Bytes, sha256: Option<[u8; 32]>) -> AppResult<Option<String>>;
+       async fn finish_upload(&self, id: &str, session: Option<&str>, parts: Vec<FinishedPart>) -> AppResult<Option<String>>;
        async fn abort_upload(&self, id: &str, session: Option<&str>) -> AppResult<()>;
        async fn read(&self, id: &str, range: Option<Range<u64>>) -> AppResult<ByteStream>;
        async fn delete(&self, id: &str) -> AppResult<()>;
        fn local_path(&self, _id: &str) -> Option<PathBuf> { None }
        async fn direct_url(&self, _id: &str, _opts: DirectOpts<'_>) -> AppResult<Option<String>> { Ok(None) }
        fn direct_origin(&self) -> Option<String> { None }
+       fn bucket_checksums(&self) -> bool { false }
+       fn direct_uploads(&self) -> bool { false }
+       async fn presign_part(&self, _id: &str, _session: &str, _index: u32, _len: u64, _sha256: &[u8; 32]) -> AppResult<Option<PresignedPart>> { Ok(None) }
+       async fn list_parts(&self, _id: &str, _session: &str) -> AppResult<Vec<PartInfo>> { /* error */ }
+       async fn object_checksum(&self, _id: &str) -> AppResult<ObjectChecksum> { /* error */ }
+       async fn check_cors(&self, _origin: &str) -> CorsCheck { CorsCheck::not_applicable() }
+       async fn apply_cors(&self, _origin: &str) -> Option<CorsApply> { None }
    }
    ```
 
-   Contract: `begin_upload` may return a session token (persisted as `uploads.backend_upload_id`, e.g. a multipart upload id). `put_chunk` must accept chunks concurrently and out of order and may be repeated for the same index (last write wins); it may return a part id (persisted per chunk). `finish_upload` receives all part ids in index order and must handle zero-byte objects. `abort_upload` and `delete` are idempotent. `read` returns exactly the requested half-open range and `AppError::not_found` for a missing object. Wrap provider errors with `backend_error(…)`: the message is shown to admins in connection tests and logged, while clients get a generic 500. `local_path` is only for backends with a real file path (enables positional reads during verification).
+   Contract: `begin_upload` may return a session token (persisted as `uploads.backend_upload_id`, e.g. a multipart upload id). `put_chunk` must accept chunks concurrently and out of order and may be repeated for the same index (last write wins); it may return a part id (persisted per chunk); `sha256` is the part's SHA-256 for backends with bucket checksums. `finish_upload` receives every part (`FinishedPart { part_id, sha256 }`) in index order, must handle zero-byte objects, and returns the object's checksum if the backend reports one. `abort_upload` and `delete` are idempotent. `read` returns exactly the requested half-open range and `AppError::not_found` for a missing object. Wrap provider errors with `backend_error(…)`: the message is shown to admins in connection tests and logged, while clients get a generic 500. `local_path` is only for backends with a real file path (enables positional reads during verification).
 
    `size` in `begin_upload` is a hint: ShareX uploads do not know their final size up front and pass the bytes read so far plus one (a lower bound) unless the whole file fit into the first chunk.
 
    Optional: a backend that can hand out short-lived URLs from which clients download an object themselves implements `direct_url` (with `DirectOpts { filename, mime, inline }` describing the content type and disposition the response must carry; it should be pure computation without a request to the backend) and `direct_origin` (`scheme://host[:port]` of those URLs, added to the app's CSP). The default implementations keep downloads streamed through the server.
+
+   Optional, for object stores: `bucket_checksums` returning true makes Kioku trust the backend's checksums instead of reading files back, which requires `list_parts` and `object_checksum`. `direct_uploads` plus `presign_part` let browsers upload parts themselves (bound to the given length and SHA-256), with `check_cors` and `apply_cors` behind the connection test and the Apply CORS rule button. The defaults keep a backend on the relay and read-back path.
 
 2. **Describe the kind** with a `Kind` (`src/storage/kind.rs`):
 
@@ -809,7 +895,7 @@ JSON in and out; errors are `{"error":{"code":"snake_case","message":"…"}}`. A
 | `PATCH`, `DELETE` | `/api/folders/{id}` | user | Rename/move, delete recursively. |
 | `GET` | `/api/folders/{id}/zip` | owner/admin | Streamed ZIP of the subtree (corrupt files skipped). |
 | `GET`, `PATCH`, `DELETE` | `/api/files/{id}` | owner/admin (`PATCH`: owner) | Metadata, rename/move, delete. |
-| `POST` | `/api/files/{id}/verify` | owner/admin | Re-run the at-rest verification. |
+| `POST` | `/api/files/{id}/verify` | owner/admin | Re-run the read-back verification (**Deep verify** for files with `verify_method: "bucket_checksum"`); answers `202` with status `verifying`. File objects carry `verify_method` (`read_back` \| `bucket_checksum` \| `null`). |
 | `GET`, `HEAD` | `/api/files/{id}/download[?inline=1]` | owner/admin | Download with `Range`, `ETag` (the root hash). `HEAD`: headers only, not counted, never redirected. |
 | `GET` | `/api/files/{id}/preview` | owner/admin | Highlighted text preview (`415 no_preview` otherwise). |
 | `GET` | `/api/preview/theme.css` | public | Syntax highlighting theme for both color schemes. |
@@ -818,11 +904,13 @@ JSON in and out; errors are `{"error":{"code":"snake_case","message":"…"}}`. A
 
 | Method | Path | Access | Purpose |
 |---|---|---|---|
-| `POST` | `/api/uploads` | user | Start an upload `{folder_id, path, size}`; intermediate folders of `path` are created. |
+| `POST` | `/api/uploads` | user | Start an upload `{folder_id, path, size}`; intermediate folders of `path` are created. The Upload object carries `direct` (chunks may go straight to the bucket) and `bucket_checksums` (the whole-file `sha256` is required at completion). |
 | `GET` | `/api/uploads` | user | Own uploads in progress. |
 | `GET`, `DELETE` | `/api/uploads/{id}` | user | Upload state including `received` chunk indices; abort. |
-| `PUT` | `/api/uploads/{id}/chunks/{index}` | user | Raw chunk body with `X-Chunk-Hash`. |
-| `POST` | `/api/uploads/{id}/complete` | user | Finish with `{root_hash}`. |
+| `PUT` | `/api/uploads/{id}/chunks/{index}` | user | Relayed chunk: raw body with `X-Chunk-Hash` (BLAKE3) and optionally `X-Chunk-Sha256`. |
+| `POST` | `/api/uploads/{id}/chunks/{index}/presign` | user | `{blake3, sha256}` → `{url, method: "PUT", headers, expires_at}`: presigned part URL for a direct upload. `409 not_direct` when the upload cannot go to the bucket directly; `429 rate_limited` above 64 per second. |
+| `POST` | `/api/uploads/{id}/chunks/{index}/commit` | user | `{etag}` → 204: marks a presigned chunk as received. `409 not_presigned` when the chunk was not presigned. |
+| `POST` | `/api/uploads/{id}/complete` | user | Finish with `{root_hash, sha256?}`; `sha256` (whole file, hex) is required for R2/S3 (`400 missing_sha256`, `400 invalid_sha256`). Errors: `409 incomplete_upload`, `422 root_hash_mismatch`, `422 checksum_mismatch` (the bucket's checksum disagrees; the upload is discarded). |
 | `POST` | `/api/sharex/upload` | upload token | Multipart upload of one file; returns `url`, `raw_url`, `page_url`, `deletion_url`, `file`. See [Upload endpoint](#upload-endpoint). |
 
 **Shares**
@@ -854,8 +942,9 @@ JSON in and out; errors are `{"error":{"code":"snake_case","message":"…"}}`. A
 | `GET`, `POST` | `/api/admin/storage/backends` | List backends (status, usage, masked config); create one. |
 | `PATCH`, `DELETE` | `/api/admin/storage/backends/{id}` | Update name/config/enabled; delete an unused backend. |
 | `POST` | `/api/admin/storage/backends/{id}/default` | Make it the default for new uploads. |
-| `POST` | `/api/admin/storage/backends/{id}/test` | Connection test with the saved config. |
+| `POST` | `/api/admin/storage/backends/{id}/test` | Connection test with the saved config. The result `{ok, latency_ms, step, error, cors, cors_detail}` includes the CORS check for direct uploads. |
 | `POST` | `/api/admin/storage/test` | Connection test with an unsaved `{kind, config, id?}`. |
+| `POST` | `/api/admin/storage/backends/{id}/cors` | Apply CORS rule: `{applied, rule, error}`; `rule` is the JSON rule to paste when `applied` is false. `409 cors_not_applicable` for backends without direct uploads. |
 
 </details>
 
@@ -878,7 +967,7 @@ cargo build --release
 
 There is no frontend build step: the browser loads the ES modules in `web/assets/js/` as they are.
 
-**WASM hasher.** `crates/hasher` (package `kioku-hasher`) compiles to `web/assets/wasm/hasher.wasm`. `.cargo/config.toml` enables `+simd128` for the `wasm32-unknown-unknown` target. The built file is checked in; after changing the crate, rebuild and copy it:
+**WASM hasher.** `crates/hasher` (package `kioku-hasher`) compiles to `web/assets/wasm/hasher.wasm` and exports `hash` (BLAKE3), `hash2` (BLAKE3 and SHA-256 of one buffer in a single call) and a streaming SHA-256 for whole files. `.cargo/config.toml` enables `+simd128` for the `wasm32-unknown-unknown` target. The built file is checked in; after changing the crate, rebuild and copy it:
 
 ```bash
 rustup target add wasm32-unknown-unknown
@@ -888,7 +977,7 @@ cp target/wasm32-unknown-unknown/release/kioku_hasher.wasm web/assets/wasm/hashe
 
 The Docker build always runs these steps, so the image's hasher is built from source.
 
-**Database.** sqlx is used with runtime queries only (no compile-time checked macros, no `DATABASE_URL` needed). The schema lives in `migrations/` (`0001_init.sql`, `0002_api_tokens.sql`, `0003_embed_settings.sql`) and is applied by `sqlx::migrate!` at startup; schema changes go into a new numbered file, since applied migrations must not change.
+**Database.** sqlx is used with runtime queries only (no compile-time checked macros, no `DATABASE_URL` needed). The schema lives in `migrations/` (`0001_init.sql` to `0004_direct_uploads.sql`) and is applied by `sqlx::migrate!` at startup; schema changes go into a new numbered file, since applied migrations must not change.
 
 **Project layout**
 
@@ -896,8 +985,8 @@ The Docker build always runs these steps, so the image's hasher is built from so
 .
 ├── Cargo.toml / Cargo.lock      server crate `kioku` + workspace
 ├── .cargo/config.toml           WASM target flags
-├── crates/hasher/               BLAKE3 hasher for the browser (wasm32-unknown-unknown)
-├── migrations/                  database schema (0001_init.sql, 0002_api_tokens.sql, 0003_embed_settings.sql)
+├── crates/hasher/               BLAKE3 + SHA-256 hasher for the browser (wasm32-unknown-unknown)
+├── migrations/                  database schema (0001_init.sql … 0004_direct_uploads.sql)
 ├── src/                         server (see Architecture)
 ├── web/                         embedded single-page app
 ├── docs/banner.svg              README banner
@@ -914,7 +1003,8 @@ There is no automated test suite in the repository yet.
 - **ZIP downloads are uncompressed** (stored entries), streamed without buffering the archive.
 - **Single instance.** State such as upload locks, the chunk memory budget, the verification queue and rate limits lives in process memory next to a local SQLite file; running several instances against the same data directory is not supported. Rate limits reset on restart.
 - **File size** is limited to 625 GiB per file by the 10,000-chunk × 64 MiB scheme, in addition to the *Maximum file size* setting.
-- **At-rest verification runs after each upload**, at startup for files still pending, and on demand (**Verify again**); there is no scheduled re-scan of stored files.
+- **Automatic read-back only on local storage.** Files on local disk are re-read after each upload and at startup when still pending; files on R2/S3 rely on the bucket's checksums and are only read back on **Deep verify**. There is no scheduled re-scan of stored files.
+- **Bucket checksum support is partly unconfirmed on R2.** The direct upload and bucket-checksum path was exercised against an S3-compatible emulator. Two R2 behaviors it depends on are not confirmed: whether `ListParts` returns per-part SHA-256 checksums (without them, parts are checked by size and `ETag` only), and whether `HeadObject` returns the composite checksum. When the bucket reports no checksum for the object, uploads fall back to the read-back, and **Test connection** passes with a warning saying so.
 - **Resume needs the file again.** Browsers cannot reopen a file after a reload, so an interrupted upload continues once the same file (same name, size and modification time, same target folder) is added again within 7 days and before the server purges the upload.
 - **Shares with a download limit** serve whole files only (no resumable or ranged downloads, no in-browser media seeking) and have no previews. Download limits apply to file shares only.
 - **ShareX uploads are single requests**: no resume, and the whole file must fit through any request body limit in front of Kioku (Cloudflare: 100 MB). Without a `Content-Length` header, the configured chunk size is used as is, so such a file can have at most 10,000 × *Upload chunk size* bytes.
