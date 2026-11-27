@@ -28,7 +28,7 @@ export function mount(root, ctx) {
   setTitle('Shared with you');
 
   function loading() {
-    mountEl(main, h('div', { class: 'share-card' }, h('div', { class: 'share-card__loading' }, spinner(24))));
+    mountEl(main, h('div', { class: 'share-card', 'data-solid': '' }, h('div', { class: 'share-card__loading' }, spinner(24))));
   }
 
   function unavailable() {
@@ -37,7 +37,7 @@ export function mount(root, ctx) {
       main,
       h(
         'div',
-        { class: 'share-card share-card--center' },
+        { class: 'share-card share-card--center', 'data-solid': '' },
         emptyState({
           icon: 'ban',
           title: 'This link is unavailable',
@@ -88,7 +88,7 @@ export function mount(root, ctx) {
       main,
       h(
         'section',
-        { class: 'share-card share-lock' },
+        { class: 'share-card share-lock', 'data-solid': '' },
         h('div', { class: 'share-lock__icon' }, icon('lock', { size: 20 })),
         h('h1', { class: 'share-card__title' }, 'This share is protected'),
         h('p', { class: 'muted' }, h('strong', null, info.owner), ` shared a ${info.kind} with you: `, h('strong', null, info.name)),
@@ -115,7 +115,7 @@ export function mount(root, ctx) {
       main,
       h(
         'section',
-        { class: 'share-card share-file' },
+        { class: 'share-card share-file', 'data-solid': '' },
         h('div', { class: 'share-file__icon ficon ficon--xl', dataset: { kind } }, icon(fileIconName(file.mime, file.name), { size: 32 })),
         h('h1', { class: 'share-card__title share-file__name' }, file.name),
         h('div', { class: 'cluster share-file__badges' }, badge(formatBytes(file.size), 'neutral'), statusBadge(file.status), info.requires_password ? badge('Protected', 'accent', 'lock') : null),
@@ -189,7 +189,7 @@ export function mount(root, ctx) {
       main,
       h(
         'section',
-        { class: 'share-card share-folder' },
+        { class: 'share-card share-folder', 'data-solid': '' },
         h('div', { class: 'share-folder__head' }, h('div', { class: 'share-folder__icon ficon ficon--lg', dataset: { kind: 'folder' } }, icon('folder', { size: 22 })), h('div', { class: 'share-folder__titles' }, h('h1', { class: 'share-card__title' }, info.name), metaLine(info)), zipBtn),
         h('div', { class: 'share-folder__bar' }, crumbs, h('span', { class: 'spacer' }), countEl),
         h('div', { class: 'share-list' }, scroller, stateEl),
@@ -253,7 +253,7 @@ export function mount(root, ctx) {
     } catch (err) {
       if (err.name === 'AbortError' || signal.aborted) return;
       if (err.status === 404) unavailable();
-      else mountEl(main, h('div', { class: 'share-card' }, errorState(err, () => start())));
+      else mountEl(main, h('div', { class: 'share-card', 'data-solid': '' }, errorState(err, () => start())));
     }
   }
 

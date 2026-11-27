@@ -13,7 +13,7 @@
 import { h, text } from '../dom.js';
 import { icon } from '../icons.js';
 import { formatBytes, formatSpeed, formatPercent, formatNumber, formatDuration } from '../format.js';
-import { tokenColor } from '../components/reactive-bg.js';
+import { tokenColor } from '../components/signal-field.js';
 import { onThemeChange } from '../theme.js';
 import { UploadManager } from './engine.js';
 

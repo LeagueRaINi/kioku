@@ -283,9 +283,11 @@
     flex-direction: column;
     gap: var(--space-3);
     animation: rise var(--dur-3) var(--ease) both;
-    /* Loose text (heading, notices, footer) has no box at all: the dot field thins out around the
-       words themselves (`data-quiet`, see components/reactive-bg.js). Only bordered panels are surfaces. */
+    /* Loose text (heading, notices, footer) has no box at all: the signal field's fibres route around
+       the words themselves (`data-quiet`) and around the opaque panels (`data-solid`), see
+       components/signal-field.js. Only bordered panels are surfaces. */
     & > .auth-card__form,
+    & > .auth-pending,
     & > .empty-state {
       background: var(--bg);
       border-radius: var(--r-panel);
@@ -861,7 +863,8 @@
     font-size: 12px;
   }
 
-  /* File drag-over: a full-window opaque overlay; the energized dot field is its stage. */
+  /* File drag-over: a full-window opaque overlay; the energized signal field is its stage. After a
+     drop the burst plays while the overlay fades out (`.is-leaving`). */
   .drop-overlay {
     position: fixed;
     inset: 0;
@@ -870,6 +873,14 @@
     animation: fade-in var(--dur-2) var(--ease) both;
     & > :not(.drop-overlay__stage) {
       pointer-events: none;
+    }
+    &.is-leaving {
+      pointer-events: none;
+      animation: fade-out 420ms var(--ease) 200ms both;
+      & > .drop-overlay__frame,
+      & > .drop-overlay__label {
+        animation: fade-out var(--dur-2) var(--ease) both;
+      }
     }
   }
   .drop-overlay__stage {

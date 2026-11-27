@@ -10,7 +10,7 @@ import { createUploadPanel } from './upload/panel.js';
 import { dragHasFiles } from './upload/sources.js';
 import { emptyState, errorState, linkButton, setTitle, spinner } from './components/ui.js';
 import { initEffects } from './effects.js';
-import { DotField } from './components/reactive-bg.js';
+import { SignalField } from './components/signal-field.js';
 import { registerServiceWorker, initOfflineBanner, initInstall, initUploadBadge } from './pwa.js';
 import { uploads } from './upload/engine.js';
 
@@ -36,7 +36,7 @@ let shell = null;
 let uploadPanel = null;
 let current = { controller: null, cleanup: null };
 let renderSeq = 0;
-// The reactive dot field lives only behind the standalone pages (login, register, public share).
+// The signal field lives only behind the standalone pages (login, register, public share).
 let pageField = null;
 
 function teardown() {
@@ -68,7 +68,7 @@ function standaloneRoot() {
   pageField?.destroy();
   const root = h('div', { class: 'standalone' });
   appEl.replaceChildren(root);
-  pageField = new DotField(root, { fixed: true });
+  pageField = new SignalField(root, { fixed: true });
   return root;
 }
 
@@ -163,7 +163,7 @@ async function render() {
       console.error(err);
       root.replaceChildren(h('div', { class: 'page' }, errorState(err, () => location.reload())));
     }
-    // Standalone roots host the fixed dot field: animate the page content, not the root.
+    // Standalone roots host the fixed signal field: animate the page content, not the root.
     return meta.auth ? root : root.lastElementChild;
   });
 }

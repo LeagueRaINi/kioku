@@ -17,7 +17,7 @@ import { uploads } from '../upload/engine.js';
 import { storageBackends } from '../storage-names.js';
 import { fromFileList, fromDataTransfer, dragHasFiles } from '../upload/sources.js';
 import { takeSharedFiles } from '../pwa.js';
-import { DotField } from '../components/reactive-bg.js';
+import { SignalField } from '../components/signal-field.js';
 import { verifyLabel, verifyMethodText, confirmVerify, isBucketVerified } from '../verify.js';
 
 const collator = new Intl.Collator(undefined, { numeric: true, sensitivity: 'base' });
@@ -146,7 +146,7 @@ export function mount(root, ctx) {
 
   const scroller = h('div', { class: 'files__scroller', tabindex: '0', role: 'listbox', 'aria-multiselectable': 'true', 'aria-label': 'Files and folders' });
   const stateLayer = h('div', { class: 'files__state' });
-  // File drag-over: a full-window opaque overlay; the dot field is its stage while it is shown.
+  // File drag-over: a full-window opaque overlay; the signal field is its stage while it is shown.
   const dropStage = h('div', { class: 'drop-overlay__stage' });
   const dropOverlay = h('div', { class: 'drop-overlay', hidden: true }, dropStage, h('div', { class: 'drop-overlay__frame', 'aria-hidden': 'true' }), h('span', { class: 'drop-overlay__label', role: 'status' }, icon('upload', { size: 14 }), 'Drop to upload'));
   document.body.append(dropOverlay);
@@ -797,17 +797,36 @@ export function mount(root, ctx) {
     dirInput.value = '';
   });
 
-  // Drag-over: a full-window opaque overlay that hosts the energized dot field (only while shown).
+  // Drag-over: a full-window opaque overlay that hosts the energized signal field (only while shown).
+  // A drop fires a burst from the drop point while the overlay fades out.
   let dropField = null;
+  let dropLeaving = 0;
   function showDrop() {
+    if (dropLeaving) {
+      clearTimeout(dropLeaving);
+      dropLeaving = 0;
+      dropOverlay.classList.remove('is-leaving');
+    }
     if (!dropOverlay.hidden) return;
     dropOverlay.hidden = false;
-    dropField = new DotField(dropStage, { drag: true });
+    dropField = new SignalField(dropStage, { drag: true });
   }
   function hideDrop() {
+    clearTimeout(dropLeaving);
+    dropLeaving = 0;
+    dropOverlay.classList.remove('is-leaving');
     dropOverlay.hidden = true;
     dropField?.destroy();
     dropField = null;
+  }
+  function dropBurst(x, y) {
+    if (!dropField || matchMedia('(prefers-reduced-motion: reduce)').matches) {
+      hideDrop();
+      return;
+    }
+    dropField.burst(x, y);
+    dropOverlay.classList.add('is-leaving');
+    dropLeaving = setTimeout(hideDrop, 650);
   }
   const onWindowDragEnter = (e) => {
     if (dragHasFiles(e)) showDrop();
@@ -823,7 +842,7 @@ export function mount(root, ctx) {
   });
   dropOverlay.addEventListener('drop', (e) => {
     e.preventDefault();
-    hideDrop();
+    dropBurst(e.clientX, e.clientY);
     if (!dragHasFiles(e)) return;
     let closeToast = null;
     const slow = setTimeout(() => {

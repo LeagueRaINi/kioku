@@ -18,15 +18,14 @@ export function mount(root, ctx) {
   root.append(h('div', { class: 'auth-page' }, bar.el, h('div', { class: 'auth-page__center' }, card)));
 
   if (!store.config?.registration_enabled) {
-    mountEl(
-      card,
-      emptyState({
-        icon: 'lock',
-        title: 'Registration is closed',
-        text: `New accounts cannot be created on ${site} right now. Ask an administrator for access.`,
-        actions: [linkButton({ label: 'Back to sign in', href: '/login', variant: 'primary' })],
-      }),
-    );
+    const closed = emptyState({
+      icon: 'lock',
+      title: 'Registration is closed',
+      text: `New accounts cannot be created on ${site} right now. Ask an administrator for access.`,
+      actions: [linkButton({ label: 'Back to sign in', href: '/login', variant: 'primary' })],
+    });
+    closed.dataset.solid = '';
+    mountEl(card, closed);
     return () => bar.dispose();
   }
 
@@ -38,7 +37,7 @@ export function mount(root, ctx) {
 
   const form = h(
     'form',
-    { class: 'auth-card__form', novalidate: true },
+    { class: 'auth-card__form', novalidate: true, 'data-solid': '' },
     field({ label: 'Username', control: username, hint: '3–32 characters: letters, digits, “_”, “.” or “-”.' }),
     labeled('Password', pw.wrap, pw.input, 'At least 8 characters.'),
     labeled('Confirm password', pw2.wrap, pw2.input),
@@ -89,7 +88,7 @@ export function mount(root, ctx) {
       card,
       h(
         'div',
-        { class: 'auth-pending', 'data-quiet': '' },
+        { class: 'auth-pending', 'data-solid': '' },
         h('div', { class: 'auth-pending__icon' }, icon('clock', { size: 30 })),
         h('h1', { class: 'auth-card__title' }, 'Awaiting approval'),
         h('p', { class: 'muted' }, 'Thanks, ', h('strong', null, name), `. Your account was created and is now awaiting administrator approval. You'll be able to sign in to ${site} once an administrator approves it.`),

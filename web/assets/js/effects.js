@@ -4,9 +4,9 @@
 //   [data-magnetic]    drift toward the pointer (--mx, --my)
 //   [data-tilt]        3D tilt toward the pointer (--rx, --ry)
 //   [data-glide]       container whose [data-glide-item] children share one gliding hover highlight
-// plus forwarding to live dot fields (standalone pages, drag overlay) and number tweens. Disabled
+// plus forwarding to live signal fields (standalone pages, drag overlay) and number tweens. Disabled
 // under reduced motion; hover effects are skipped for coarse/touch pointers.
-import { fieldsPointer, fieldsLeave, fieldsRipple, fieldsInvalidate } from './components/reactive-bg.js';
+import { fieldsPointer, fieldsLeave, fieldsRipple, fieldsInvalidate } from './components/signal-field.js';
 
 const reduced = matchMedia('(prefers-reduced-motion: reduce)');
 const finePointer = matchMedia('(hover: hover) and (pointer: fine)');

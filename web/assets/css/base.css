@@ -62,7 +62,6 @@
     --on-accent: oklch(0.14 0.005 270);
     --danger: oklch(0.68 0.18 25);
     --warning: oklch(0.8 0.13 78);
-    --dot: color-mix(in oklch, var(--text) 14%, transparent);
     --shadow-float: 0 12px 32px -8px oklch(0 0 0 / 0.55), 0 2px 6px oklch(0 0 0 / 0.3);
     --backdrop: oklch(0.08 0.005 270 / 0.6);
   }
@@ -84,7 +83,6 @@
     --on-accent: oklch(0.99 0 0);
     --danger: oklch(0.55 0.2 25);
     --warning: oklch(0.64 0.15 68);
-    --dot: color-mix(in oklch, var(--text) 16%, transparent);
     --shadow-float: 0 12px 32px -10px oklch(0.25 0.01 270 / 0.2), 0 2px 6px oklch(0.25 0.01 270 / 0.07);
     --backdrop: oklch(0.3 0.006 270 / 0.28);
   }
@@ -235,12 +233,12 @@
     color: var(--text-2);
   }
 
-  /* Reactive dot field (components/reactive-bg.js): standalone pages and the drag-over overlay only. */
-  .field-host {
+  /* Signal field (components/signal-field.js): standalone pages and the drag-over overlay only. */
+  .signal-field-host {
     position: relative;
     isolation: isolate;
   }
-  .dot-field {
+  .signal-field {
     position: absolute;
     inset: 0;
     z-index: -1;
@@ -248,7 +246,7 @@
     height: 100%;
     pointer-events: none;
   }
-  .dot-field--fixed {
+  .signal-field--fixed {
     position: fixed;
     width: 100vw;
     height: 100dvh;
@@ -278,6 +276,11 @@
   }
   @keyframes fade-in {
     from {
+      opacity: 0;
+    }
+  }
+  @keyframes fade-out {
+    to {
       opacity: 0;
     }
   }
@@ -361,7 +364,7 @@
     }
   }
 
-  /* Reduced motion: static equivalents. The canvas is never created; a static CSS dot grid stands in. */
+  /* Reduced motion: static equivalents (the signal field draws a single still frame). */
   @media (prefers-reduced-motion: reduce) {
     *,
     *::before,
@@ -375,12 +378,6 @@
     ::view-transition-old(*),
     ::view-transition-new(*) {
       animation: none !important;
-    }
-    /* Static equivalent of the reactive field. */
-    .field-host {
-      background-image: radial-gradient(circle at center, var(--dot) 1px, transparent 1.4px);
-      background-size: 28px 28px;
-      background-attachment: fixed;
     }
   }
 }

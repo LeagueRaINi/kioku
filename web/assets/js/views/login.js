@@ -25,7 +25,7 @@ export function mount(root, ctx) {
 
   const form = h(
     'form',
-    { class: 'auth-card__form', novalidate: true },
+    { class: 'auth-card__form', novalidate: true, 'data-solid': '' },
     notice,
     field({ label: 'Username', control: username }),
     labeled('Password', pw.wrap, pw.input),
