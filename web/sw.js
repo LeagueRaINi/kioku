@@ -37,7 +37,9 @@ async function networkFirst(request, navigation) {
   const cache = await caches.open(SHELL_CACHE);
   const key = navigation ? INDEX : request;
   try {
-    const response = await fetch(request);
+    // Assets always revalidate (ETag → 304), even when a proxy stretched their max-age: an old
+    // module next to a newer server breaks forms. Navigation requests cannot take an init.
+    const response = await fetch(request, navigation ? undefined : { cache: 'no-cache' });
     const type = response.headers.get('content-type') || '';
     const storable = response.ok && response.type === 'basic' && !response.redirected && (!navigation || type.startsWith('text/html'));
     if (storable) await cache.put(key, response.clone());
