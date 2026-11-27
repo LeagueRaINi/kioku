@@ -404,6 +404,14 @@ async fn link_preview_block(state: &AppState, headers: &HeaderMap, path: &str) -
         Some(token) => match crate::shares::link_preview(state, token).await {
             Some(LinkPreview { site_name: share_site_name, author, title, description, color, image_only, media }) => {
                 let provider = if share_site_name.is_empty() { &site_name } else { &share_site_name };
+                // Discord's video layout shows no description, only the provider line above the
+                // title: carry the description there so size and type still appear.
+                let provider = if matches!(media, PreviewMedia::Video { .. }) && !description.trim().is_empty() {
+                    let line = description.lines().map(str::trim).filter(|l| !l.is_empty()).collect::<Vec<_>>().join(" · ");
+                    format!("{provider} · {line}")
+                } else {
+                    provider.clone()
+                };
                 let provider: String = provider.chars().take(SITE_NAME_MAX_CHARS).collect();
                 block.property("og:site_name", &provider);
                 block.property("og:url", &format!("{base}{path}"));

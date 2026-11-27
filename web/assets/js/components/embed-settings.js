@@ -23,13 +23,17 @@ function renderPreview(r) {
   if (r.image_only && r.media === 'image') {
     return h('div', { class: 'embed-prev embed-prev--bare' }, media);
   }
+  // Discord's video layout drops the description; the server moves it into the provider line.
+  const video = r.media === 'video';
+  const descLine = (r.description || '').split('\n').map((l) => l.trim()).filter(Boolean).join(' · ');
+  const provider = video && descLine ? [r.site_name, descLine].filter(Boolean).join(' · ') : r.site_name;
   const textCol = h(
     'div',
     { class: 'embed-prev__text' },
-    r.site_name ? h('p', { class: 'embed-prev__provider' }, r.site_name) : null,
+    provider ? h('p', { class: 'embed-prev__provider' }, provider) : null,
     r.author ? h('p', { class: 'embed-prev__author' }, r.author) : null,
     r.title ? h('p', { class: 'embed-prev__title' }, r.title) : null,
-    r.description ? h('p', { class: 'embed-prev__desc' }, r.description) : null,
+    !video && r.description ? h('p', { class: 'embed-prev__desc' }, r.description) : null,
   );
   const thumb = r.media === 'none' ? h('div', { class: 'embed-prev__thumb', 'aria-hidden': 'true' }, icon('logo', { size: 26 })) : null;
   return h('div', { class: 'embed-prev', style: { '--embed-color': color } }, h('div', { class: 'embed-prev__row' }, textCol, thumb), media);
