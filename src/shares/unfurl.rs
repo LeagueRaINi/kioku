@@ -28,7 +28,8 @@ pub struct LinkPreview {
     pub description: String,
     /// `#rrggbb`; None → default accent.
     pub color: Option<String>,
-    pub image_only: bool,
+    /// Image and video shares: unfurl as the media alone, without the text card.
+    pub media_only: bool,
     pub media: PreviewMedia,
 }
 
@@ -70,7 +71,7 @@ pub(super) async fn preview_for_share(
             title: "Protected share".to_owned(),
             description: "Enter the password to open this share.".to_owned(),
             color: None,
-            image_only: false,
+            media_only: false,
             media: PreviewMedia::None,
         }));
     }
@@ -163,14 +164,14 @@ pub(super) async fn preview_for_share(
     };
 
     let text = render(&settings, &ctx);
-    let image_only = settings.image_only && matches!(media, PreviewMedia::Image { .. });
+    let media_only = settings.media_only && matches!(media, PreviewMedia::Image { .. } | PreviewMedia::Video { .. });
     Ok(Some(LinkPreview {
         site_name: text.site_name,
         author: text.author,
         title: text.title,
         description: text.description,
         color: Some(settings.color),
-        image_only,
+        media_only,
         media,
     }))
 }

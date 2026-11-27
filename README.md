@@ -552,8 +552,8 @@ When a Kioku link is pasted into Discord, or any other app that unfurls links, t
 | Direct link `/r/<token>/<name>` to an image | The image itself (the file is sent inline with its own content type); no text. |
 | Direct link to a video or audio file | The app's inline player for the file (Discord: video needs HTTPS). |
 | Direct link to any other file | No card: the file is sent as a download (`Content-Disposition: attachment`). |
-| Share page `/s/<token>` of a PNG, GIF, JPEG, WebP or AVIF image | Card with the owner's [custom embed](#custom-embeds) text and the image large below it, or the image alone when *Show images without the text card* is on. |
-| Share page of an MP4, WebM or QuickTime video | Inline video player for the raw link with a static poster as preview frame (see [Videos](#videos)). Discord shows no description in this layout. |
+| Share page `/s/<token>` of a PNG, GIF, JPEG, WebP or AVIF image | Card with the owner's [custom embed](#custom-embeds) text and the image large below it, or the image alone when *Show images and videos without the text card* is on. |
+| Share page of an MP4, WebM or QuickTime video | Inline video player for the raw link with a static poster as preview frame (see [Videos](#videos)). Discord shows no description in this layout, so Kioku appends the rendered description to the provider line above the title (`<site name> · <description>`). With *Show images and videos without the text card* on: the player alone, without provider line or title. |
 | Share page of any other file (audio, other formats, files not verified yet) | Text card with the custom embed text and the Kioku icon as a small thumbnail. |
 | Share page of a folder | Text card, by default `Folder · <n> files · <size> · shared by <owner>` (verified files in the subtree), with the icon. |
 | Password-protected share | `/s/…`: "Protected share" and "Enter the password to open this share.", default color, no file or owner name, no media. `/r/…` redirects to that page. |
@@ -574,7 +574,7 @@ Each user sets up their cards under **Account → Link embeds**. The settings ap
 | Title | `{name}` | Linked title; left out when it renders empty. |
 | Description | `{size} · {type} · shared by {owner}` | May contain line breaks; left out when it renders empty. For folder shares the unchanged default renders as `Folder · {files} files · {size} · shared by {owner}`. |
 | Color | `#889ef6` | Accent bar of the card, `#RRGGBB`. Native color picker plus a hex field. |
-| Show images without the text card | off | Image shares only: the card is the picture alone (`twitter:card` `photo`). |
+| Show images and videos without the text card | off | Image and video shares only: no site name, title, description or author is sent, so the card is the picture alone (`twitter:card` `photo`) or the video player alone. Other files and folders keep their text card. |
 
 Site name, author and title are single lines of up to 256 characters, the description up to 1024 characters; otherwise saving fails with `400 invalid_embed`. Discord still shows at most the first 70 bytes of the title and 350 bytes of the description.
 

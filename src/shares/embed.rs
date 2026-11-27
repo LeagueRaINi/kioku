@@ -57,7 +57,7 @@ pub(super) struct EmbedSettings {
     pub title: String,
     pub description: String,
     pub color: String,
-    pub image_only: bool,
+    pub media_only: bool,
 }
 
 impl EmbedSettings {
@@ -68,7 +68,7 @@ impl EmbedSettings {
             title: DEFAULT_TITLE.to_owned(),
             description: DEFAULT_DESCRIPTION.to_owned(),
             color: crate::web::ACCENT_COLOR.to_owned(),
-            image_only: false,
+            media_only: false,
         }
     }
 
@@ -104,7 +104,7 @@ fn invalid(message: impl Into<String>) -> AppError {
 /// Stored settings of `user_id`, or the defaults when there is no row.
 pub(super) async fn load_settings(state: &AppState, user_id: &str) -> AppResult<EmbedSettings> {
     let stored = sqlx::query_as::<_, EmbedSettings>(
-        "SELECT site_name, author, title, description, color, image_only FROM embed_settings WHERE user_id = ?1",
+        "SELECT site_name, author, title, description, color, media_only FROM embed_settings WHERE user_id = ?1",
     )
     .bind(user_id)
     .fetch_optional(&state.db)
@@ -244,11 +244,11 @@ pub(super) async fn put_settings(
 ) -> AppResult<Json<SettingsResponse>> {
     settings.validate()?;
     sqlx::query(
-        "INSERT INTO embed_settings (user_id, site_name, author, title, description, color, image_only, updated_at) \
+        "INSERT INTO embed_settings (user_id, site_name, author, title, description, color, media_only, updated_at) \
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8) \
          ON CONFLICT(user_id) DO UPDATE SET site_name = excluded.site_name, author = excluded.author, \
              title = excluded.title, description = excluded.description, color = excluded.color, \
-             image_only = excluded.image_only, updated_at = excluded.updated_at",
+             media_only = excluded.media_only, updated_at = excluded.updated_at",
     )
     .bind(&user.id)
     .bind(&settings.site_name)
@@ -256,7 +256,7 @@ pub(super) async fn put_settings(
     .bind(&settings.title)
     .bind(&settings.description)
     .bind(&settings.color)
-    .bind(settings.image_only)
+    .bind(settings.media_only)
     .bind(util::now())
     .execute(&state.db)
     .await?;
@@ -282,7 +282,7 @@ pub(super) struct RenderedEmbed {
     title: String,
     description: String,
     color: String,
-    image_only: bool,
+    media_only: bool,
     media: &'static str,
 }
 
@@ -294,7 +294,7 @@ impl From<LinkPreview> for RenderedEmbed {
             title: preview.title,
             description: preview.description,
             color: preview.color.unwrap_or_else(|| crate::web::ACCENT_COLOR.to_owned()),
-            image_only: preview.image_only,
+            media_only: preview.media_only,
             media: match preview.media {
                 PreviewMedia::None => "none",
                 PreviewMedia::Image { .. } => "image",
@@ -353,7 +353,7 @@ pub(super) async fn render_preview(
         title: text.title,
         description: text.description,
         color: settings.color,
-        image_only: settings.image_only,
+        media_only: settings.media_only,
         media: "image",
     }))
 }

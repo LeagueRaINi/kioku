@@ -402,35 +402,39 @@ async fn link_preview_block(state: &AppState, headers: &HeaderMap, path: &str) -
     let share_token = path.strip_prefix("/s/").filter(|t| !t.is_empty() && !t.contains('/'));
     match share_token {
         Some(token) => match crate::shares::link_preview(state, token).await {
-            Some(LinkPreview { site_name: share_site_name, author, title, description, color, image_only, media }) => {
-                let provider = if share_site_name.is_empty() { &site_name } else { &share_site_name };
-                // Discord's video layout shows no description, only the provider line above the
-                // title: carry the description there so size and type still appear.
-                let provider = if matches!(media, PreviewMedia::Video { .. }) && !description.trim().is_empty() {
-                    let line = description.lines().map(str::trim).filter(|l| !l.is_empty()).collect::<Vec<_>>().join(" · ");
-                    format!("{provider} · {line}")
-                } else {
-                    provider.clone()
-                };
-                let provider: String = provider.chars().take(SITE_NAME_MAX_CHARS).collect();
-                block.property("og:site_name", &provider);
-                block.property("og:url", &format!("{base}{path}"));
+            Some(LinkPreview { site_name: share_site_name, author, title, description, color, media_only, media }) => {
                 if let Some(color) = color.filter(|c| is_hex_color(c)) {
                     theme_color = color;
                 }
-                block.text(&title, &description);
-                if !author.is_empty() {
-                    let token_query = percent_encoding::utf8_percent_encode(token, percent_encoding::NON_ALPHANUMERIC);
-                    let href = escape_attr(&format!("{base}/api/oembed?token={token_query}"));
-                    block.0.push_str(&format!(
-                        "    <link rel=\"alternate\" type=\"application/json+oembed\" href=\"{href}\" />\n"
-                    ));
+                block.property("og:url", &format!("{base}{path}"));
+                // Media alone (owner's choice, image and video shares only): no site name, title,
+                // description or author, so the card is just the picture or the player.
+                if !media_only {
+                    let provider = if share_site_name.is_empty() { &site_name } else { &share_site_name };
+                    // Discord's video layout shows no description, only the provider line above the
+                    // title: carry the description there so size and type still appear.
+                    let provider = if matches!(media, PreviewMedia::Video { .. }) && !description.trim().is_empty() {
+                        let line = description.lines().map(str::trim).filter(|l| !l.is_empty()).collect::<Vec<_>>().join(" · ");
+                        format!("{provider} · {line}")
+                    } else {
+                        provider.clone()
+                    };
+                    let provider: String = provider.chars().take(SITE_NAME_MAX_CHARS).collect();
+                    block.property("og:site_name", &provider);
+                    block.text(&title, &description);
+                    if !author.is_empty() {
+                        let token_query = percent_encoding::utf8_percent_encode(token, percent_encoding::NON_ALPHANUMERIC);
+                        let href = escape_attr(&format!("{base}/api/oembed?token={token_query}"));
+                        block.0.push_str(&format!(
+                            "    <link rel=\"alternate\" type=\"application/json+oembed\" href=\"{href}\" />\n"
+                        ));
+                    }
                 }
                 match media {
                     PreviewMedia::Image { raw_path, mime } => {
                         block.property("og:image", &format!("{base}{raw_path}"));
                         block.property("og:image:type", &mime);
-                        block.name("twitter:card", if image_only { "photo" } else { "summary_large_image" });
+                        block.name("twitter:card", if media_only { "photo" } else { "summary_large_image" });
                     }
                     PreviewMedia::Video { raw_path, mime } => {
                         let url = format!("{base}{raw_path}");

@@ -20,7 +20,7 @@ function renderPreview(r) {
       : r.media === 'video'
         ? h('div', { class: 'embed-prev__image embed-prev__image--video', 'aria-hidden': 'true' }, h('span', { class: 'embed-prev__play' }, icon('play', { size: 20 })))
         : null;
-  if (r.image_only && r.media === 'image') {
+  if (r.media_only && (r.media === 'image' || r.media === 'video')) {
     return h('div', { class: 'embed-prev embed-prev--bare' }, media);
   }
   // Discord's video layout drops the description; the server moves it into the provider line.
@@ -66,8 +66,8 @@ export function embedSettingsPanel() {
     };
     const colorPick = h('input', { type: 'color', class: 'embeds__color', 'aria-label': 'Embed color' });
     const colorHex = input({ class: 'input mono embeds__hex', maxlength: '7', autocomplete: 'off', spellcheck: 'false', 'aria-label': 'Embed color (hex)' });
-    const imageOnly = switchControl({ label: 'Show images without the text card', description: 'Image shares unfurl as the picture alone.' });
-    const imageOnlyInput = imageOnly.querySelector('.switch__input');
+    const mediaOnly = switchControl({ label: 'Show images and videos without the text card', description: 'Image and video shares unfurl as the media alone, with no title or description.' });
+    const mediaOnlyInput = mediaOnly.querySelector('.switch__input');
     const err = formError();
     const previewSlot = h('div', { class: 'embeds__preview', 'aria-live': 'polite' });
 
@@ -103,14 +103,14 @@ export function embedSettingsPanel() {
       colorPick.value = HEX.test(s.color) ? s.color.toLowerCase() : '#5865f2';
       colorHex.value = s.color ?? '';
       colorHex.removeAttribute('aria-invalid');
-      imageOnlyInput.checked = !!s.image_only;
+      mediaOnlyInput.checked = !!s.media_only;
     }
 
     function current() {
       const out = {};
       for (const key of TEMPLATE_KEYS) out[key] = inputs[key].value;
       out.color = colorHex.value.trim();
-      out.image_only = imageOnlyInput.checked;
+      out.media_only = mediaOnlyInput.checked;
       return out;
     }
 
@@ -153,7 +153,7 @@ export function embedSettingsPanel() {
       refresh();
     });
     for (const key of TEMPLATE_KEYS) inputs[key].addEventListener('input', refresh);
-    imageOnlyInput.addEventListener('change', refresh);
+    mediaOnlyInput.addEventListener('change', refresh);
 
     const saveBtn = button({ label: 'Save embed', icon: 'check', variant: 'primary', type: 'submit' });
     const resetBtn = button({
@@ -192,7 +192,7 @@ export function embedSettingsPanel() {
           field({ label: 'Description', control: inputs.description }),
           h('div', { class: 'field' }, h('span', { class: 'field__label' }, 'Placeholders'), chips),
           h('div', { class: 'field' }, h('span', { class: 'field__label' }, 'Color'), h('div', { class: 'embeds__color-row' }, colorPick, colorHex)),
-          imageOnly,
+          mediaOnly,
         ),
         h('div', { class: 'embeds__preview-col' }, h('span', { class: 'field__label' }, 'Preview'), previewSlot, h('p', { class: 'field__hint' }, `Sample: a 1.4 MiB screenshot shared on ${store.config?.site_name || 'Kioku'}.`)),
       ),
