@@ -154,6 +154,10 @@ export function mount(root, ctx) {
       validate: (v) => (isWhole(v) && v >= 1 ? null : 'Session lifetime must be positive.'),
     }),
     public_shares_enabled: switchSetting('public_shares_enabled', { label: 'Public share links', description: 'Users can create links that work without an account.' }),
+    stream_raw_links: switchSetting('stream_raw_links', {
+      label: 'Keep direct links on this site',
+      description: 'Direct file links (/r/…) stream through this server instead of redirecting to the storage bucket, so the address stays short. Uses server bandwidth; only matters for bucket storage with direct downloads on.',
+    }),
     max_share_days: numberSetting('max_share_days', {
       label: 'Maximum share lifetime (days)',
       hint: 'Share links expire after at most this many days.',
@@ -187,7 +191,7 @@ export function mount(root, ctx) {
     card('settings', 'General', 'Branding and addresses for this server.', fields.site_name.el, fields.public_base_url.el),
     card('users', 'Accounts', 'Who can sign up and how much they may store.', fields.registration_enabled.el, fields.require_approval.el, fields.default_quota_bytes.el),
     card('upload', 'Storage & uploads', 'Limits for uploaded files and the chunked upload protocol.', fields.max_file_size_bytes.el, fields.chunk_size_bytes.el, fields.upload_ttl_hours.el),
-    card('share', 'Sessions & sharing', 'Sign-in sessions and public share links.', fields.session_ttl_hours.el, fields.public_shares_enabled.el, fields.max_share_days.el),
+    card('share', 'Sessions & sharing', 'Sign-in sessions and public share links.', fields.session_ttl_hours.el, fields.public_shares_enabled.el, fields.max_share_days.el, fields.stream_raw_links.el),
     h('div', { class: 'form-actions adm-sticky-actions' }, statusEl, h('span', { class: 'spacer' }), resetBtn, saveBtn),
   );
 

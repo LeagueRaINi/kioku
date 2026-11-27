@@ -214,6 +214,7 @@ Stored in the `settings` table and edited in **Admin → Settings** (`GET`/`PUT 
 | `upload_ttl_hours` | Abandoned upload expiry (hours) | 48 | 1–8760. Unfinished uploads without progress for this long are deleted (checked every 10 minutes). |
 | `session_ttl_hours` | Session lifetime (days) | 720 h (30 days) | 1–87600 hours; the UI edits it in days. Applies to new sign-ins; a session is not extended by activity. |
 | `max_share_days` | Maximum share lifetime (days) | unlimited (`0`) | 0–36500. When set, share links must expire within this many days, and links created without an expiry get the maximum. |
+| `stream_raw_links` | Keep direct links on this site | off | Off: raw links `/r/…` redirect to a presigned bucket URL like other downloads (on bucket backends with direct downloads on), so the browser's address bar shows that URL. On: Kioku streams them itself, so the address stays `/r/<code>.<ext>`, at the cost of server bandwidth. |
 
 ## Storage backends
 
@@ -289,7 +290,7 @@ With direct downloads on, Kioku checks access, share validity and download limit
 
 - downloads by owners and admins, including the inline image/video/audio previews (`/api/files/{id}/download`);
 - downloads and image/video/audio previews through share links without a download limit (`/api/public/shares/{token}/files/{file_id}/download`);
-- raw links `/r/<code>.<ext>` (the browser's address bar then shows the presigned bucket URL).
+- raw links `/r/<code>.<ext>` (the address bar then shows the presigned bucket URL), unless *Keep direct links on this site* (`stream_raw_links`) is on.
 
 The URL is signed locally (AWS SigV4 query signature, no request to the bucket) and carries signed `response-content-type` (the file's MIME type) and `response-content-disposition` overrides (`inline` for image/video/audio views, otherwise `attachment`, with the RFC 5987-encoded file name), so the bucket answers with the right headers although objects are stored without metadata. The bucket itself stays private.
 

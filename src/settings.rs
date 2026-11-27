@@ -34,6 +34,9 @@ pub struct Settings {
     pub max_share_days: i64,
     /// "" = derive from the request; else an http(s) origin (no path/query), no trailing slash
     pub public_base_url: String,
+    /// false: raw links `/r/…` redirect to the bucket like other downloads; true: streamed
+    /// through Kioku so the address stays on this site (costs server bandwidth)
+    pub stream_raw_links: bool,
 }
 
 impl Default for Settings {
@@ -50,6 +53,7 @@ impl Default for Settings {
             session_ttl_hours: 720,
             max_share_days: 0,
             public_base_url: String::new(),
+            stream_raw_links: false,
         }
     }
 }

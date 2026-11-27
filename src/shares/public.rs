@@ -377,14 +377,14 @@ pub(super) async fn download(
     require_unlocked(&state, &share, &jar)?;
     let file = shared_file(&state, &share, &file_id).await?;
     let inline = matches!(query.inline.as_deref(), Some("1" | "true"));
-    serve_shared_file(&state, &share, &file, &method, headers, inline).await
+    serve_shared_file(&state, &share, &file, &method, headers, inline, true).await
 }
 
 /// Serves a file of a valid, unlocked share with download accounting. Limited shares: every
 /// request counts and is proxied whole, so partial requests cannot fetch the content without
-/// consuming downloads. Unlimited shares may be answered by the storage backend directly.
-/// `HEAD` (routed here by axum's GET routes) answers the proxied response's headers without a
-/// body, never counts, and never redirects (presigned URLs are signed for GET only).
+/// consuming downloads. Unlimited shares may be answered by the storage backend directly when
+/// `allow_direct` is set. `HEAD` (routed here by axum's GET routes) answers the proxied response's
+/// headers without a body, never counts, and never redirects (presigned URLs are signed for GET only).
 async fn serve_shared_file(
     state: &AppState,
     share: &ShareRow,
@@ -392,6 +392,7 @@ async fn serve_shared_file(
     method: &Method,
     mut headers: HeaderMap,
     inline: bool,
+    allow_direct: bool,
 ) -> AppResult<Response> {
     let limited = share.max_downloads.is_some();
     if limited {
@@ -405,9 +406,9 @@ async fn serve_shared_file(
         return counted(state, share, crate::files::serve_file(state, file, &headers, inline, false)).await;
     }
     if !counts_as_download(&headers, file.size) {
-        return crate::files::serve_file(state, file, &headers, inline, true).await;
+        return crate::files::serve_file(state, file, &headers, inline, allow_direct).await;
     }
-    counted(state, share, crate::files::serve_file(state, file, &headers, inline, true)).await
+    counted(state, share, crate::files::serve_file(state, file, &headers, inline, allow_direct)).await
 }
 
 /// `GET`/`HEAD /r/{token}` and `/r/{token}.{ext}`: raw link of a file share (the extension is
@@ -447,7 +448,8 @@ async fn serve_raw(state: &AppState, token: &str, method: &Method, headers: Head
             .into_response());
     }
     let file = shared_file(state, &share, file_id).await?;
-    serve_shared_file(state, &share, &file, method, headers, true).await
+    let allow_direct = !state.settings().stream_raw_links;
+    serve_shared_file(state, &share, &file, method, headers, true, allow_direct).await
 }
 
 /// Records a download, then produces the response; the download is given back if that fails.
