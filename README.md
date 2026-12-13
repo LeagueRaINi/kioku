@@ -374,17 +374,17 @@ Every upload is split into fixed-size chunks. The uploader hashes each chunk; th
 ### Local storage: relay and read-back
 
 - **In transit.** The browser sends each chunk to `PUT /api/uploads/{id}/chunks/{index}` with its BLAKE3 in `X-Chunk-Hash` (and its MD5 in `X-Chunk-Md5`). The server buffers the chunk in memory, checks its length (`400 invalid_chunk`) and its BLAKE3 hash (`422 chunk_hash_mismatch`) **before anything reaches storage**. Memory for buffered chunks is bounded to 512 MiB across all uploads; a request that cannot get memory within 60 s gets `503 server_busy`. Each user may have 8 chunk requests in flight (more get `429`, which the client retries), and a chunk body that stalls for 30 s is dropped (`408 chunk_timeout`).
-- **At rest.** After completion the file has status `verifying`, and a background pass reads the stored file back, recomputes the chunk hashes, the root hash and the whole-file SHA-256, and compares them with the recorded root hash and the SHA-256 the uploader sent. The file becomes `verified` (verification method `read_back`) or `corrupt`. Two passes run at a time. A pass that fails with an error (for example an unreachable disk) is retried after 5 s, 30 s and 120 s; after that the file stays `verifying` and is picked up again by **Verify again** or at the next start, when files still `verifying` are re-queued.
+- **At rest.** After completion the file has status `verifying`, and a background pass reads the stored file back, recomputes the chunk hashes, the root hash and the whole-file SHA-256, and compares them with the recorded root hash and the SHA-256 the uploader sent. The file becomes `verified` (verification method `read_back`) or `corrupt`. Two passes run at a time; new uploads go first, and re-checks requested with **Verify again** or **Deep verify** use at most one of the two, so they never hold up uploads. A pass that fails with an error (for example an unreachable disk) is retried after 5 s, 30 s and 120 s; after that the file stays `verifying` and is picked up again by **Verify again** or at the next start, when files still `verifying` are re-queued.
 
 ### R2 and S3: direct to the bucket
 
 - **Direct parts.** When the upload reports `direct: true`, the browser asks `POST /api/uploads/{id}/chunks/{index}/presign` with the chunk's BLAKE3 and MD5. Kioku records both and returns a presigned `UploadPart` URL, valid for one hour, whose signature covers `Content-Length` and `Content-MD5`: the bucket accepts exactly that many bytes with exactly that MD5. The browser `PUT`s the chunk there with the returned header (`Content-MD5`), reads the part's `ETag` from the answer and reports it with `POST …/chunks/{index}/commit`; only then does the chunk count as received. A part the bucket rejects for its content (`400 BadDigest`) is re-read, re-hashed and sent again; an expired or refused signature is presigned again. Presigning is limited to 64 requests per second per user.
 - **Relayed parts.** Chunks sent through Kioku (direct uploads off, the CORS fallback, ShareX) are checked as on local storage; Kioku computes the part's MD5 (and rejects the chunk if it differs from `X-Chunk-Md5`) and sends the part to the bucket with a signed `Content-MD5`, which the bucket verifies again. If the bucket answers with an MD5-shaped `ETag` that differs from that MD5, the chunk request fails and the client retries it. One upload may mix direct and relayed parts.
-- **Completion.** `complete` must carry the whole-file `sha256` (`400 missing_sha256`; `400 invalid_sha256` when it is not 64 hex characters). After the root-hash check Kioku lists the parts in the bucket (`ListParts`): every part must be present, have exactly the expected size and carry the `ETag` that was committed. Parts that fail are marked as not received and the request answers `409 incomplete_upload` with their number, so the browser sends them again. Then it completes the multipart upload and reads the object's size and `ETag` (`HeadObject`):
+- **Completion.** `complete` must carry the whole-file `sha256` (`400 missing_sha256`; `400 invalid_sha256` when it is not 64 hex characters). After the root-hash check Kioku lists the parts in the bucket (`ListParts`): every part must be present, have exactly the expected size and carry the `ETag` that was committed. Parts that fail are marked as not received and the request answers `409 incomplete_upload` with their number, so the browser sends them again. A repeated `complete` after the bucket already assembled the object (the first one was cut off before the file was recorded) skips the listing. Then it completes the multipart upload and reads the object's size and `ETag` (`HeadObject`):
   - a size different from the upload's: the object is deleted, the upload is dropped and the request fails with `422 checksum_mismatch`;
   - every part's `ETag` equal to its recorded MD5, and the object's `ETag` equal to `md5(concatenated raw part MD5s)-N` with `N` the number of parts (for a zero-byte file, a single plain upload: the MD5 of empty input): the file is `verified` right away (verification method `bucket_checksum`, `sha256` as sent by the uploader) and is never read back automatically;
   - part `ETag`s that are not MD5s (some S3 providers use other `ETag`s, e.g. with SSE-KMS encryption), an object `ETag` in an unexpected format, or object metadata that cannot be read: the upload is not rejected, but Kioku falls back to the background read-back described above.
-- **Deep verify.** For files verified by bucket checksums, the file details say "Verified by the bucket's checksums on upload", the SHA-256 is marked "(computed by the uploader)", and the action is called **Deep verify**. After a confirmation, `POST /api/files/{id}/verify` downloads the whole object once from the bucket to the server and recomputes the BLAKE3 root hash and the SHA-256; both must match, otherwise the file becomes `corrupt`. On success it reads "Verified by re-reading the stored file" (`read_back`). While the pass runs the file is `verifying`, so share links answer `409 file_not_verified` until it finishes; if the server restarts in between, the file returns to `verified`.
+- **Deep verify.** For files verified by bucket checksums, the file details say "Verified by the bucket's checksums on upload", the SHA-256 is marked "(computed by the uploader)", and the action is called **Deep verify**. After a confirmation, `POST /api/files/{id}/verify` downloads the whole object once from the bucket to the server and recomputes the BLAKE3 root hash and the SHA-256; both must match, otherwise the file becomes `corrupt`. On success it reads "Verified by re-reading the stored file" (`read_back`). While the pass runs the file is `verifying`, so share links answer `409 file_not_verified` until it finishes; if the server restarts in between, the file returns to `verified`. A `corrupt` file loses its verification method, so verifying it again always runs the full read-back, also across a restart.
 
 ### Status
 
@@ -437,7 +437,7 @@ sequenceDiagram
 - A share points to exactly one file or one folder of the owner. The link is `/s/<code>` with a random 10-character code from `[0-9A-Za-z]` (about 59.5 bits, case-sensitive). Links created before short codes carry 32 hex characters and keep working. It works without an account.
 - **Raw links** `/r/<code>.<ext>` (the extension of the file name, left out when it is not short and alphanumeric; it is cosmetic) serve the file of a **file** share directly, e.g. for embedding or for ShareX. `/r/<code>` without extension and the older form `/r/<token>/<file name>` work too. The share dialog and the share list offer them as **Copy direct link** for file shares without a password. They follow the same validity and counting rules as share downloads; a password-protected share redirects to its page `/s/<code>`, a folder share answers 404, and a file that is not verified yet answers `409 file_not_verified`. Images, video and audio are sent inline, everything else as a download. Crawlers get exactly the same answers as browsers.
 - **`HEAD` requests** to raw links and share downloads return the headers of the proxied response (content type, length, disposition, `Accept-Ranges`) without a body. They never count as a download and are never redirected to a bucket.
-- **Password** (optional, up to 256 characters): stored as an Argon2id hash. A correct password sets an `HttpOnly` unlock cookie `kioku_share_<share id>` for 24 hours, a BLAKE3 keyed MAC over the share id and its password hash. Unlock attempts are rate-limited per share and client IP.
+- **Password** (optional, up to 256 characters): stored as an Argon2id hash. A correct password sets an `HttpOnly` unlock cookie `kioku_share_<share id>` for 24 hours, a BLAKE3 keyed MAC over the share id and its password hash. Unlock attempts are rate-limited per share and client IP. Until a share is unlocked, its page and the public API show neither the file or folder name nor the owner.
 - **Expiry** (optional): bounded by *Maximum share lifetime* when that setting is non-zero.
 - **Download limit** (optional, file shares only): every request to a limited share counts and is served as a whole file (no byte ranges), and previews are disabled, so the limit cannot be bypassed with partial requests. The count is incremented atomically and given back if the response cannot be produced.
 - **Folder shares** let recipients browse the subtree, preview and download single files, and download the folder or a subfolder as ZIP. Each file download and each ZIP download counts against the share's download counter; range requests that start after the first byte (resumed downloads, media seeking) do not.
@@ -513,7 +513,7 @@ Response `201 Created` (abridged; `file` is the complete File object, as in the 
 
 What happens on the server:
 
-- **Storage and integrity.** The client sends no hashes, so the server cuts the incoming stream into chunks of the *Upload chunk size* (with a `Content-Length` the size is chosen as for browser uploads), BLAKE3-hashes each chunk (on R2/S3 also its SHA-256), computes the whole-file SHA-256 while streaming, and stores the chunks on the default backend under the same memory budget as browser uploads, without buffering the whole file. Completion works like a browser upload: on local storage the file is `verifying` until the read-back; on R2/S3 the parts and the object checksum are checked and the file is `verified` right away. The in-transit comparison with a client-side hash does not exist for this endpoint; use HTTPS.
+- **Storage and integrity.** The client sends no hashes, so the server cuts the incoming stream into chunks of the *Upload chunk size* (with a `Content-Length` the size is chosen as for browser uploads), BLAKE3-hashes each chunk (on R2/S3 also its MD5), computes the whole-file SHA-256 while streaming, and stores the chunks on the default backend under the same memory budget as browser uploads, without buffering the whole file. Completion works like a browser upload: on local storage the file is `verifying` until the read-back; on R2/S3 the parts and the object checksum are checked and the file is `verified` right away. The in-transit comparison with a client-side hash does not exist for this endpoint; use HTTPS.
 - **Limits.** *Maximum file size* and the user's quota are checked up front from `Content-Length` (when present) and again as bytes arrive; a file may have at most 10,000 chunks. Each upload occupies one of the user's 8 concurrent upload slots.
 - **Name and folder.** The file name is the last path component of the part's file name, with control characters removed and shortened to 255 characters (keeping an extension of up to 16 characters); without a usable name it becomes `upload-<file id>`. Names already taken in the target folder get the usual ` (1)` suffix. The MIME type is derived from the name.
 - **Link.** The server creates a share without password and without download limit, with the token's link expiry. Public shares must be enabled. If the share cannot be created, the uploaded file is deleted again.
@@ -653,7 +653,7 @@ Behind a reverse proxy, `/manifest.webmanifest`, `/sw.js` and `/share-target` mu
   | Presigning direct upload parts | user | 64 | 64 per second |
 
 - **Secrets at rest.** Storage credentials are encrypted with the master key (see [Master key](#master-key)) and are never returned by the API: the admin API reports only which secret fields are set. Back up and protect the master key separately from the database.
-- **Link previews.** The card of a share page shows anyone who has the link (people and crawlers) the rendered embed text, by default the file or folder name, size and owner's username; the share page itself shows that to visitors anyway. Password-protected shares expose no file names, owner names or media in their previews, and download-limited shares expose no media. The tags never depend on cookies, and all values are HTML-escaped. `GET /api/oembed` is public and answers only for valid shares without a password whose author line is non-empty.
+- **Link previews.** The card of a share page shows anyone who has the link (people and crawlers) the rendered embed text, by default the file or folder name, size and owner's username; the share page itself shows that to visitors anyway. Password-protected shares expose no file names, owner names or media in their previews or on the locked share page, and download-limited shares expose no media. The tags never depend on cookies, and all values are HTML-escaped. `GET /api/oembed` is public and answers only for valid shares without a password whose author line is non-empty.
 - **User content isolation.** Downloads served by Kioku carry `Content-Security-Policy: sandbox; default-src 'none'; style-src 'unsafe-inline'` and `X-Content-Type-Options: nosniff`, and are sent as `Content-Disposition: attachment` unless an inline view of an image, video or audio file was requested. An uploaded HTML or SVG file therefore cannot run script in the application's origin. Downloads redirected to a bucket ([Direct downloads](#direct-downloads)) are served from the bucket's own origin, with the content type and disposition fixed by the signed URL (inline only for image, video and audio). MIME types are derived from the file name on the server, never taken from the client. Text previews are HTML-escaped and syntax-highlighted on the server.
 - **Application headers.** The app, its assets and the service worker are served with `Content-Security-Policy: default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'; connect-src 'self'; img-src 'self' data: blob:; media-src 'self' blob:; style-src 'self' 'unsafe-inline'; manifest-src 'self'; frame-ancestors 'none'`, where `connect-src`, `img-src` and `media-src` additionally list the origins of R2/S3 backends with direct uploads or direct downloads on. Every response carries `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer` (the ShareX deletion confirmation page uses `same-origin`) and `X-Frame-Options: DENY`. The frontend builds the DOM through text nodes and loads scripts, styles and data only from its own origin; images and media may come from those buckets, and upload parts go to them. `POST /share-target` lies outside `/api/`, needs no sign-in and ignores its body; only the service worker reads shared content, inside the browser.
 - **Direct uploads.** A presigned part URL lets its holder write exactly one part of one upload session, with exactly the signed length and MD5, for one hour; it cannot read or list the bucket. Presign and commit require the uploading user's session, and a part only counts once Kioku has listed it in the bucket with the expected size and `ETag` at completion.
@@ -753,7 +753,7 @@ Replace the source tree with the new version, then rebuild and restart:
 docker compose up -d --build
 ```
 
-or `cargo build --release` and restart the binary. Database migrations from `migrations/` are applied automatically at startup. On `SIGTERM` (Unix) or Ctrl-C the server stops accepting connections and drains open ones; transfers still running when the compose grace period (30 s) ends are cut off, and interrupted uploads can be resumed afterwards.
+or `cargo build --release` and restart the binary. Database migrations from `migrations/` are applied automatically at startup. On `SIGTERM` (Unix) or Ctrl-C the server stops accepting connections and drains open ones for up to 25 s; transfers still running then are cut off, and interrupted uploads can be resumed afterwards.
 
 ## Architecture
 
@@ -780,7 +780,8 @@ All `/api/*` routers, the raw links `/r/{token}` and `/r/{token}/{filename}`, an
 | `state.rs` | `AppState`: database pool, config, rate limiter, storage, transfer state, cached settings. |
 | `error.rs` | `AppError` / `AppResult`; JSON error body `{"error":{"code","message"}}`. |
 | `models.rs` | Row types for users, folders, files, shares, upload tokens (`ApiTokenRow`). |
-| `util.rs` | Time, UUID v7 ids, random tokens. |
+| `util.rs` | Time, UUID v7 ids, random tokens, `Content-Disposition`, HTML and `LIKE` escaping. |
+| `cleanup.rs` | Storage deletion journal (`pending_deletes`): objects of deleted files, folders and users are recorded in the deleting transaction and removed by one background worker, with retries. |
 | `web.rs` | Embedded assets (rust-embed), SPA fallback with injected link-preview tags (`og:*`, `twitter:card`, `theme-color`, oEmbed link; ETag from the final HTML), `/api/health`, CSP (with direct-download origins), security headers, `Origin` check. |
 | `zip.rs` | Streamed, uncompressed ZIP of a folder subtree; classic format when it fits, ZIP64 otherwise. |
 | `auth/` | `extract.rs` (`AuthUser`, `AdminUser`, `ClientIp`), `handlers.rs` (register, login, logout, me, password), `api_tokens.rs` (upload token management, `TokenUser` bearer extractor, `public_base_url`), `password.rs` (Argon2id), `session.rs` (cookies, session purge), `limiter.rs` (governor rate limits). |
@@ -816,6 +817,10 @@ All `/api/*` routers, the raw links `/r/{token}` and `/r/{token}/{filename}`, an
 | `migrations/0003_embed_settings.sql` | `embed_settings` table: per-user embed templates, color and image-only flag. |
 | `migrations/0004_direct_uploads.sql` | `uploads.sha256` (uploader's whole-file SHA-256), `upload_chunks.sha256`, `files.verify_method` (`read_back` \| `bucket_checksum`). |
 | `migrations/0005_part_md5.sql` | Renames `upload_chunks.sha256` to `md5`: the part MD5 of object-store uploads. |
+| `migrations/0006_media_only.sql` | Renames `embed_settings.image_only` to `media_only`. |
+| `migrations/0007_fk_indexes.sql` | Indexes on the folder/file references of `shares`, `uploads` and `api_tokens`, so cascading deletes do not scan those tables. |
+| `migrations/0008_pending_deletes.sql` | `pending_deletes` table: the storage deletion journal. |
+| `migrations/0009_corrupt_verify_method.sql` | Clears `files.verify_method` of `corrupt` files. |
 
 </details>
 
@@ -897,7 +902,7 @@ JSON in and out; errors are `{"error":{"code":"snake_case","message":"…"}}`. A
 | `GET` | `/manifest.webmanifest` | public | Web app manifest generated from the site name. |
 | `GET` | `/sw.js` | public | Service worker (`Service-Worker-Allowed: /`). |
 | `POST` | `/share-target` | public | Share-target fallback when no service worker handles it: `303 See Other` to `/files`. |
-| `GET` | `/api/config` | public | `site_name`, `registration_enabled`, `public_shares_enabled`. |
+| `GET` | `/api/config` | public | `site_name`, `registration_enabled`, `public_shares_enabled`, `max_share_days`. |
 | `POST` | `/api/auth/register` | public | Create an account (`pending` or `active`); no session. |
 | `POST` | `/api/auth/login` | public | Sign in; sets `kioku_session`. |
 | `POST` | `/api/auth/logout` | user | Sign out. |
@@ -942,11 +947,11 @@ JSON in and out; errors are `{"error":{"code":"snake_case","message":"…"}}`. A
 
 | Method | Path | Access | Purpose |
 |---|---|---|---|
-| `POST`, `GET` | `/api/shares` | user | Create a share; list own shares. Share objects carry `raw_url` (`/r/<code>.<ext>`) for file shares without a password, otherwise `null`. |
+| `POST`, `GET` | `/api/shares` | user | Create a share; list own shares, newest first (`?limit=&offset=`, limit default 100, max 500; answers `items` and `total`). Share objects carry `raw_url` (`/r/<code>.<ext>`) for file shares without a password, otherwise `null`. |
 | `DELETE` | `/api/shares/{id}` | owner/admin | Revoke. |
-| `GET` | `/api/public/shares/{token}` | public | Share metadata (file details once unlocked). |
+| `GET` | `/api/public/shares/{token}` | public | Share metadata (`name`, `owner` and file details are `null` until a password-protected share is unlocked). |
 | `POST` | `/api/public/shares/{token}/unlock` | public | Submit the share password; sets the unlock cookie. |
-| `GET` | `/api/public/shares/{token}/fs?folder_id=` | public | Listing inside a shared folder. |
+| `GET` | `/api/public/shares/{token}/fs?folder_id=` | public | Listing inside a shared folder: folders as `id`, `name`; files as `id`, `name`, `size`, `mime`, `sha256`, `status`. |
 | `GET`, `HEAD` | `/api/public/shares/{token}/files/{file_id}/download[?inline=1]` | public | Download a shared file (`HEAD` not counted). |
 | `GET` | `/api/public/shares/{token}/files/{file_id}/preview` | public | Text preview of a shared file. |
 | `GET` | `/api/public/shares/{token}/zip[?folder_id=]` | public | ZIP of a shared folder (verified files only). |
@@ -962,7 +967,7 @@ JSON in and out; errors are `{"error":{"code":"snake_case","message":"…"}}`. A
 | `PATCH`, `DELETE` | `/api/admin/users/{id}` | Change `status`, `role`, `quota_bytes`, `password`; delete with all data. |
 | `GET`, `PUT` | `/api/admin/settings` | Read / partially update the admin settings. |
 | `GET` | `/api/admin/files?q=&owner_id=&status=&limit=&offset=` | All files, newest first (limit default 100, max 500). |
-| `GET` | `/api/admin/shares` | All shares. |
+| `GET` | `/api/admin/shares?q=&limit=&offset=` | All shares, newest first (`q` matches the target name or the owner; limit default 100, max 500). |
 | `GET` | `/api/admin/storage/kinds` | Backend types with their form fields. |
 | `GET`, `POST` | `/api/admin/storage/backends` | List backends (status, usage, masked config); create one. |
 | `PATCH`, `DELETE` | `/api/admin/storage/backends/{id}` | Update name/config/enabled; delete an unused backend. |
@@ -1002,7 +1007,7 @@ cp target/wasm32-unknown-unknown/release/kioku_hasher.wasm web/assets/wasm/hashe
 
 The Docker build always runs these steps, so the image's hasher is built from source.
 
-**Database.** sqlx is used with runtime queries only (no compile-time checked macros, no `DATABASE_URL` needed). The schema lives in `migrations/` (`0001_init.sql` to `0005_part_md5.sql`) and is applied by `sqlx::migrate!` at startup; schema changes go into a new numbered file, since applied migrations must not change.
+**Database.** sqlx is used with runtime queries only (no compile-time checked macros, no `DATABASE_URL` needed). The schema lives in `migrations/` (`0001_init.sql` to `0009_corrupt_verify_method.sql`) and is applied by `sqlx::migrate!` at startup; schema changes go into a new numbered file, since applied migrations must not change.
 
 **Project layout**
 
@@ -1011,7 +1016,7 @@ The Docker build always runs these steps, so the image's hasher is built from so
 ├── Cargo.toml / Cargo.lock      server crate `kioku` + workspace
 ├── .cargo/config.toml           WASM target flags
 ├── crates/hasher/               BLAKE3, MD5 and SHA-256 hasher for the browser (wasm32-unknown-unknown)
-├── migrations/                  database schema (0001_init.sql … 0005_part_md5.sql)
+├── migrations/                  database schema (0001_init.sql … 0009_corrupt_verify_method.sql)
 ├── src/                         server (see Architecture)
 ├── web/                         embedded single-page app
 ├── docs/banner.svg              README banner
@@ -1038,7 +1043,7 @@ There is no automated test suite in the repository yet.
 - **Previews** cover images, video and audio (as far as the browser can play them) and text/code. Text previews show the first 512 KiB; lines longer than 5,000 characters disable highlighting. Other formats (PDF, office documents, archives, …) are download-only.
 - **No generated thumbnails or video frames**: share-page cards of videos use one static poster image, and other non-image files show the Kioku icon. Custom embed text applies to share pages only; direct links unfurl as the bare media. Unfurlers cache cards (Discord: about 30 minutes), so changes show up with a delay.
 - **Account recovery** works only through an admin password reset; there is no e-mail or self-service reset.
-- **No trash, versioning or deduplication**: deleting a file or folder removes the stored data immediately.
+- **No trash, versioning or deduplication**: deleting a file or folder is final. The entry disappears at once; the stored data is removed in the background and retried if the storage backend cannot be reached.
 - **Sessions** have a fixed lifetime from sign-in and are not extended by activity.
 - **PWA features depend on the browser**: installation and offline start need a secure context and service-worker support; the share target needs an installed app in a Chromium-based browser on Android or desktop (not iOS); app badges and the native share sheet only appear where the platform provides them. Offline, only the app shell opens; files and listings need the server.
 - **The browser needs** ES modules, module Web Workers and WebAssembly; the interface uses native `<dialog>` and the Popover API, so it targets current browsers.
