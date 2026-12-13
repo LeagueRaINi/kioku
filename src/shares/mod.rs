@@ -10,7 +10,8 @@ pub use unfurl::{LinkPreview, PreviewMedia, link_preview};
 
 use axum::Json;
 use axum::Router;
-use axum::extract::{Path, State};
+use axum::extract::rejection::{JsonRejection, PathRejection, QueryRejection};
+use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::Response;
 use axum::routing::{delete, get, post};
@@ -239,6 +240,23 @@ impl ShareViewRow {
 #[derive(Serialize)]
 struct ShareList {
     items: Vec<ShareJson>,
+    /// Shares matching the request, across all pages.
+    total: i64,
+}
+
+#[derive(Deserialize)]
+struct ShareListQuery {
+    /// Admin listing only: substring of the target name or the owner's username.
+    q: Option<String>,
+    limit: Option<i64>,
+    offset: Option<i64>,
+}
+
+impl ShareListQuery {
+    /// `(limit, offset)`: 100 per page unless given, at most 500.
+    fn page(&self) -> (i64, i64) {
+        (self.limit.unwrap_or(100).clamp(1, 500), self.offset.unwrap_or(0).max(0))
+    }
 }
 
 #[derive(Deserialize)]
@@ -253,8 +271,9 @@ struct CreateShareBody {
 async fn create_share(
     State(state): State<AppState>,
     user: AuthUser,
-    Json(body): Json<CreateShareBody>,
+    body: Result<Json<CreateShareBody>, JsonRejection>,
 ) -> AppResult<(StatusCode, Json<ShareJson>)> {
+    let Json(body) = body?;
     let settings = state.settings();
     if !settings.public_shares_enabled {
         return Err(shares_disabled());
@@ -338,24 +357,64 @@ async fn create_share(
     Ok((StatusCode::CREATED, Json(row.into_json(false))))
 }
 
-async fn list_own_shares(State(state): State<AppState>, user: AuthUser) -> AppResult<Json<ShareList>> {
+async fn list_own_shares(
+    State(state): State<AppState>,
+    user: AuthUser,
+    query: Result<Query<ShareListQuery>, QueryRejection>,
+) -> AppResult<Json<ShareList>> {
+    let Query(query) = query?;
+    let (limit, offset) = query.page();
     let rows = sqlx::query_as::<_, ShareViewRow>(share_view_query!(
-        "WHERE s.owner_id = ?1 ORDER BY s.created_at DESC, s.id DESC"
+        "WHERE s.owner_id = ?1 ORDER BY s.created_at DESC, s.id DESC LIMIT ?2 OFFSET ?3"
     ))
     .bind(&user.id)
+    .bind(limit)
+    .bind(offset)
     .fetch_all(&state.db)
     .await?;
-    Ok(Json(ShareList { items: rows.into_iter().map(|row| row.into_json(false)).collect() }))
-}
-
-async fn list_all_shares(State(state): State<AppState>, AdminUser(_): AdminUser) -> AppResult<Json<ShareList>> {
-    let rows = sqlx::query_as::<_, ShareViewRow>(share_view_query!("ORDER BY s.created_at DESC, s.id DESC"))
-        .fetch_all(&state.db)
+    let total = sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM shares WHERE owner_id = ?1")
+        .bind(&user.id)
+        .fetch_one(&state.db)
         .await?;
-    Ok(Json(ShareList { items: rows.into_iter().map(|row| row.into_json(true)).collect() }))
+    Ok(Json(ShareList { items: rows.into_iter().map(|row| row.into_json(false)).collect(), total }))
 }
 
-async fn delete_share(State(state): State<AppState>, user: AuthUser, Path(id): Path<String>) -> AppResult<StatusCode> {
+async fn list_all_shares(
+    State(state): State<AppState>,
+    AdminUser(_): AdminUser,
+    query: Result<Query<ShareListQuery>, QueryRejection>,
+) -> AppResult<Json<ShareList>> {
+    let Query(query) = query?;
+    let (limit, offset) = query.page();
+    let pattern = query.q.as_deref().map(str::trim).filter(|q| !q.is_empty()).map(util::like_pattern);
+    let rows = sqlx::query_as::<_, ShareViewRow>(share_view_query!(
+        "WHERE (?1 IS NULL OR COALESCE(fi.name, fo.name) LIKE ?1 ESCAPE '\\' OR u.username LIKE ?1 ESCAPE '\\') \
+         ORDER BY s.created_at DESC, s.id DESC LIMIT ?2 OFFSET ?3"
+    ))
+    .bind(pattern.as_deref())
+    .bind(limit)
+    .bind(offset)
+    .fetch_all(&state.db)
+    .await?;
+    let total = sqlx::query_scalar::<_, i64>(
+        "SELECT COUNT(*) FROM shares s \
+         JOIN users u ON u.id = s.owner_id \
+         LEFT JOIN files fi ON fi.id = s.file_id \
+         LEFT JOIN folders fo ON fo.id = s.folder_id \
+         WHERE (?1 IS NULL OR COALESCE(fi.name, fo.name) LIKE ?1 ESCAPE '\\' OR u.username LIKE ?1 ESCAPE '\\')",
+    )
+    .bind(pattern.as_deref())
+    .fetch_one(&state.db)
+    .await?;
+    Ok(Json(ShareList { items: rows.into_iter().map(|row| row.into_json(true)).collect(), total }))
+}
+
+async fn delete_share(
+    State(state): State<AppState>,
+    user: AuthUser,
+    path: Result<Path<String>, PathRejection>,
+) -> AppResult<StatusCode> {
+    let Path(id) = path?;
     let deleted = sqlx::query("DELETE FROM shares WHERE id = ?1 AND (owner_id = ?2 OR ?3)")
         .bind(&id)
         .bind(&user.id)
@@ -369,7 +428,12 @@ async fn delete_share(State(state): State<AppState>, user: AuthUser, Path(id): P
     Ok(StatusCode::NO_CONTENT)
 }
 
-async fn owner_folder_zip(State(state): State<AppState>, user: AuthUser, Path(id): Path<String>) -> AppResult<Response> {
+async fn owner_folder_zip(
+    State(state): State<AppState>,
+    user: AuthUser,
+    path: Result<Path<String>, PathRejection>,
+) -> AppResult<Response> {
+    let Path(id) = path?;
     let folder = sqlx::query_as::<_, FolderRow>("SELECT * FROM folders WHERE id = ?1")
         .bind(&id)
         .fetch_optional(&state.db)

@@ -12,6 +12,7 @@ use tower_http::compression::CompressionLayer;
 
 use crate::error::{AppError, AppResult};
 use crate::state::AppState;
+use crate::util::escape_html;
 
 /// CSP for the SPA document and its assets; `{media}` is replaced by the extra origins allowed for
 /// images/media (direct bucket downloads) and connections (direct bucket uploads).
@@ -331,21 +332,6 @@ fn is_hex_color(value: &str) -> bool {
     value.len() == 7 && value.starts_with('#') && value[1..].bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-fn escape_attr(value: &str) -> String {
-    let mut out = String::with_capacity(value.len());
-    for c in value.chars() {
-        match c {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '"' => out.push_str("&quot;"),
-            '\'' => out.push_str("&#39;"),
-            _ => out.push(c),
-        }
-    }
-    out
-}
-
 /// Longest prefix of `value` that fits in `max` bytes and ends on a char boundary.
 fn truncate_bytes(value: &str, max: usize) -> &str {
     if value.len() <= max {
@@ -362,11 +348,11 @@ struct MetaBlock(String);
 
 impl MetaBlock {
     fn property(&mut self, property: &str, content: &str) {
-        self.0.push_str(&format!("    <meta property=\"{property}\" content=\"{}\" />\n", escape_attr(content)));
+        self.0.push_str(&format!("    <meta property=\"{property}\" content=\"{}\" />\n", escape_html(content)));
     }
 
     fn name(&mut self, name: &str, content: &str) {
-        self.0.push_str(&format!("    <meta name=\"{name}\" content=\"{}\" />\n", escape_attr(content)));
+        self.0.push_str(&format!("    <meta name=\"{name}\" content=\"{}\" />\n", escape_html(content)));
     }
 
     fn image(&mut self, url: &str, width: u32, height: u32) {
@@ -424,7 +410,7 @@ async fn link_preview_block(state: &AppState, headers: &HeaderMap, path: &str) -
                     block.text(&title, &description);
                     if !author.is_empty() {
                         let token_query = percent_encoding::utf8_percent_encode(token, percent_encoding::NON_ALPHANUMERIC);
-                        let href = escape_attr(&format!("{base}/api/oembed?token={token_query}"));
+                        let href = escape_html(&format!("{base}/api/oembed?token={token_query}"));
                         block.0.push_str(&format!(
                             "    <link rel=\"alternate\" type=\"application/json+oembed\" href=\"{href}\" />\n"
                         ));

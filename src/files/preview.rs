@@ -15,6 +15,7 @@ use two_face::theme::EmbeddedThemeName;
 use crate::error::{AppError, AppResult};
 use crate::models::FileRow;
 use crate::state::AppState;
+use crate::util::escape_html;
 
 const PREVIEW_LIMIT: u64 = 512 * 1024;
 const SNIFF_LEN: u64 = 8 * 1024;
@@ -40,13 +41,8 @@ pub async fn preview_file(state: &AppState, file: &FileRow) -> AppResult<Respons
     let size = file.size.unsigned_abs();
     let name = file.name.clone();
     let known_syntax = tokio::task::spawn_blocking(move || syntax_for_name(&name).is_some()).await?;
-    if !known_syntax && !file.mime.starts_with("text/") {
-        let head = read_prefix(state, file, size.min(SNIFF_LEN)).await?;
-        if !looks_textual(&head, size > SNIFF_LEN) {
-            return Err(AppError::new(StatusCode::UNSUPPORTED_MEDIA_TYPE, "no_preview", "This file cannot be previewed"));
-        }
-    }
-    let data = read_prefix(state, file, size.min(PREVIEW_LIMIT)).await?;
+    let sniff = !known_syntax && !file.mime.starts_with("text/");
+    let data = read_prefix(state, file, size, sniff).await?;
     let truncated = size > PREVIEW_LIMIT;
     let name = file.name.clone();
     let preview = tokio::task::spawn_blocking(move || render(&name, data, truncated)).await?;
@@ -63,22 +59,41 @@ pub(super) async fn theme_css() -> AppResult<Response> {
         .into_response())
 }
 
-async fn read_prefix(state: &AppState, file: &FileRow, len: u64) -> AppResult<Vec<u8>> {
-    if len == 0 {
+/// The first `PREVIEW_LIMIT` bytes of a file of `size` bytes, in one storage read. With `sniff`,
+/// the read stops with 415 "no_preview" as soon as the first `SNIFF_LEN` bytes are not text.
+async fn read_prefix(state: &AppState, file: &FileRow, size: u64, sniff: bool) -> AppResult<Vec<u8>> {
+    let len = size.min(PREVIEW_LIMIT);
+    let cap = usize::try_from(len).map_err(AppError::internal)?;
+    if cap == 0 {
         return Ok(Vec::new());
     }
-    let cap = usize::try_from(len).map_err(AppError::internal)?;
+    let sniff_len = usize::try_from(size.min(SNIFF_LEN)).map_err(AppError::internal)?;
+    let mut unchecked = sniff;
     let mut stream = state.storage.read(&file.backend, &file.id, Some(0..len)).await?;
     let mut out = Vec::with_capacity(cap);
     while let Some(piece) = stream.next().await {
         let piece = piece?;
         let take = piece.len().min(cap - out.len());
         out.extend_from_slice(&piece[..take]);
+        if unchecked && out.len() >= sniff_len {
+            if !looks_textual(&out[..sniff_len], size > SNIFF_LEN) {
+                return Err(no_preview());
+            }
+            unchecked = false;
+        }
         if out.len() == cap {
             break;
         }
     }
+    // The stream ended before the sniff window filled (object shorter than recorded).
+    if unchecked && !looks_textual(&out, false) {
+        return Err(no_preview());
+    }
     Ok(out)
+}
+
+fn no_preview() -> AppError {
+    AppError::new(StatusCode::UNSUPPORTED_MEDIA_TYPE, "no_preview", "This file cannot be previewed")
 }
 
 /// Valid UTF-8 without NUL bytes; an incomplete sequence at a cut-off end is tolerated.
@@ -126,21 +141,6 @@ fn render(name: &str, mut data: Vec<u8>, truncated: bool) -> Preview {
         }
     }
     Preview { kind: "text", language: Some(syntax.name.clone()), html: generator.finalize(), truncated }
-}
-
-fn escape_html(text: &str) -> String {
-    let mut out = String::with_capacity(text.len() + text.len() / 16);
-    for c in text.chars() {
-        match c {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '"' => out.push_str("&quot;"),
-            '\'' => out.push_str("&#39;"),
-            _ => out.push(c),
-        }
-    }
-    out
 }
 
 fn build_theme_css() -> String {

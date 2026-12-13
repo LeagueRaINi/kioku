@@ -1,5 +1,6 @@
 mod admin;
 mod auth;
+mod cleanup;
 mod config;
 mod crypto;
 mod db;
@@ -17,6 +18,7 @@ mod zip;
 
 use std::io::IsTerminal;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Context;
@@ -31,6 +33,10 @@ use crate::state::AppState;
 
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
+/// Longest wait for open connections after a shutdown signal; kept below the 30 s stop grace
+/// period of `compose.yaml` so the database is still closed cleanly.
+const DRAIN_LIMIT: Duration = Duration::from_secs(25);
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -95,6 +101,7 @@ async fn main() -> anyhow::Result<()> {
 
     auth::spawn_background(state.clone());
     upload::spawn_background(state.clone());
+    cleanup::spawn_background(state.clone());
 
     let listener = tokio::net::TcpListener::bind(config.bind)
         .await
@@ -106,10 +113,22 @@ async fn main() -> anyhow::Result<()> {
         "Kioku listening on http://{local_addr}"
     );
 
-    axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>())
-        .with_graceful_shutdown(shutdown_signal())
-        .await
-        .context("serving HTTP")?;
+    let signalled = Arc::new(tokio::sync::Notify::new());
+    let server = axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>())
+        .with_graceful_shutdown({
+            let signalled = signalled.clone();
+            async move {
+                shutdown_signal().await;
+                signalled.notify_one();
+            }
+        });
+    tokio::select! {
+        served = server.into_future() => served.context("serving HTTP")?,
+        () = async {
+            signalled.notified().await;
+            tokio::time::sleep(DRAIN_LIMIT).await;
+        } => tracing::warn!("connections still open after {} s, cutting them off", DRAIN_LIMIT.as_secs()),
+    }
 
     tracing::info!("shutting down");
     pool.close().await;

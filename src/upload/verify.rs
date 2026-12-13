@@ -10,13 +10,15 @@ use axum::http::StatusCode;
 use bytes::Bytes;
 use futures_util::StreamExt;
 use sha2::{Digest, Sha256};
-use tokio::sync::{Semaphore, mpsc};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 
 use crate::models::FileRow;
 use crate::state::AppState;
 use crate::util::now;
 
 const CONCURRENCY: usize = 2;
+/// Workers a user-requested re-check may occupy: one always stays free for new uploads.
+const RECHECK_CONCURRENCY: usize = CONCURRENCY - 1;
 /// Backoff before each retry of a pass that failed with a transient error.
 const RETRY_BACKOFF: [Duration; 3] = [Duration::from_secs(5), Duration::from_secs(30), Duration::from_secs(120)];
 /// Streamed reads are hashed in batches of about this many bytes off the async threads.
@@ -24,20 +26,44 @@ const STREAM_BATCH: usize = 4 * 1024 * 1024;
 /// Inputs at least this large are hashed with the multithreaded BLAKE3 path.
 const RAYON_THRESHOLD: usize = 128 * 1024;
 
-pub(super) async fn run_workers(state: AppState, mut rx: mpsc::UnboundedReceiver<String>) {
+/// Runs the queued passes, `CONCURRENCY` at a time. New uploads go first; re-checks of stored
+/// files take what is left, so a user re-verifying many large files cannot hold up uploads.
+pub(super) async fn run_workers(
+    state: AppState,
+    mut uploads: mpsc::UnboundedReceiver<String>,
+    mut rechecks: mpsc::UnboundedReceiver<String>,
+) {
     let slots = Arc::new(Semaphore::new(CONCURRENCY));
-    while let Some(id) = rx.recv().await {
+    let recheck_slots = Arc::new(Semaphore::new(RECHECK_CONCURRENCY));
+    loop {
         let Ok(permit) = slots.clone().acquire_owned().await else {
             break;
+        };
+        let (id, recheck_permit) = tokio::select! {
+            biased;
+            Some(id) = uploads.recv() => (id, None),
+            Some(job) = next_recheck(&recheck_slots, &mut rechecks) => job,
+            else => break,
         };
         let state = state.clone();
         tokio::spawn(async move {
             state.transfer.verify_started(&id);
             verify_with_retry(&state, &id).await;
             state.transfer.verify_finished(&id);
+            drop(recheck_permit);
             drop(permit);
         });
     }
+}
+
+/// The next re-check, once one of its worker slots is free. Cancel-safe: dropping the future
+/// returns the slot and leaves the queue untouched.
+async fn next_recheck(
+    slots: &Arc<Semaphore>,
+    queue: &mut mpsc::UnboundedReceiver<String>,
+) -> Option<(String, Option<OwnedSemaphorePermit>)> {
+    let permit = slots.clone().acquire_owned().await.ok()?;
+    queue.recv().await.map(|id| (id, Some(permit)))
 }
 
 async fn verify_with_retry(state: &AppState, id: &str) {
@@ -167,7 +193,9 @@ async fn verify_once(state: &AppState, id: &str) -> anyhow::Result<()> {
             return Ok(());
         }
     };
-    let updated = sqlx::query("UPDATE files SET status = 'corrupt', verified_at = ? WHERE id = ?")
+    // Nothing vouches for a corrupt file: clearing the method makes a restart during a later
+    // re-verification re-queue the read-back (see `requeue`) instead of restoring `verified`.
+    let updated = sqlx::query("UPDATE files SET status = 'corrupt', verified_at = ?, verify_method = NULL WHERE id = ?")
         .bind(now())
         .bind(&file.id)
         .execute(&state.db)

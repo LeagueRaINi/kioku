@@ -2,6 +2,7 @@
 //! the live-preview renderer, and the public oEmbed endpoint.
 
 use axum::Json;
+use axum::extract::rejection::{JsonRejection, QueryRejection};
 use axum::extract::{Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use serde::{Deserialize, Serialize};
@@ -240,8 +241,9 @@ pub(super) async fn get_settings(State(state): State<AppState>, user: AuthUser) 
 pub(super) async fn put_settings(
     State(state): State<AppState>,
     user: AuthUser,
-    Json(mut settings): Json<EmbedSettings>,
+    body: Result<Json<EmbedSettings>, JsonRejection>,
 ) -> AppResult<Json<SettingsResponse>> {
+    let Json(mut settings) = body?;
     settings.validate()?;
     sqlx::query(
         "INSERT INTO embed_settings (user_id, site_name, author, title, description, color, media_only, updated_at) \
@@ -309,8 +311,9 @@ impl From<LinkPreview> for RenderedEmbed {
 pub(super) async fn render_preview(
     State(state): State<AppState>,
     user: AuthUser,
-    Json(request): Json<RenderRequest>,
+    body: Result<Json<RenderRequest>, JsonRejection>,
 ) -> AppResult<Json<RenderedEmbed>> {
+    let Json(request) = body?;
     let settings = match request.settings {
         Some(mut settings) => {
             settings.validate()?;
@@ -378,9 +381,10 @@ pub(super) struct Oembed {
 /// non-empty.
 pub(super) async fn oembed(
     State(state): State<AppState>,
-    Query(query): Query<OembedQuery>,
+    query: Result<Query<OembedQuery>, QueryRejection>,
     headers: HeaderMap,
 ) -> AppResult<Json<Oembed>> {
+    let Query(query) = query?;
     let not_found = || AppError::not_found("No embed for this link");
     let token = query.token.filter(|t| !t.is_empty()).ok_or_else(not_found)?;
     let preview = super::link_preview(&state, &token).await.ok_or_else(not_found)?;

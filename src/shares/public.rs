@@ -3,6 +3,7 @@
 //! file/folder id supplied by the client is confined to the shared target.
 
 use axum::Json;
+use axum::extract::rejection::{JsonRejection, PathRejection, QueryRejection};
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
@@ -80,8 +81,9 @@ fn require_unlocked(state: &AppState, share: &ShareRow, jar: &CookieJar) -> AppR
     if is_unlocked(state, share, jar) { Ok(()) } else { Err(share_locked()) }
 }
 
+/// A folder as share visitors see it.
 #[derive(sqlx::FromRow, Serialize)]
-struct Crumb {
+pub(super) struct Crumb {
     id: String,
     name: String,
 }
@@ -202,7 +204,8 @@ fn counts_as_download(headers: &HeaderMap, size: i64) -> bool {
     }
 }
 
-#[derive(Serialize)]
+/// A file as share visitors see it: no owner, backend or internal hashes.
+#[derive(sqlx::FromRow, Serialize)]
 pub(super) struct PublicFile {
     id: String,
     name: String,
@@ -215,8 +218,9 @@ pub(super) struct PublicFile {
 #[derive(Serialize)]
 pub(super) struct PublicShare {
     kind: &'static str,
-    name: String,
-    owner: String,
+    /// Target name and owner; null until a password-protected share is unlocked.
+    name: Option<String>,
+    owner: Option<String>,
     requires_password: bool,
     unlocked: bool,
     /// Share has a download limit: every download counts and previews are unavailable.
@@ -228,9 +232,10 @@ pub(super) struct PublicShare {
 
 pub(super) async fn metadata(
     State(state): State<AppState>,
-    Path(token): Path<String>,
+    path: Result<Path<String>, PathRejection>,
     jar: CookieJar,
 ) -> AppResult<Json<PublicShare>> {
+    let Path(token) = path?;
     let share = load_valid_share(&state, &token).await?;
     let unlocked = is_unlocked(&state, &share, &jar);
     let owner = sqlx::query_scalar::<_, String>("SELECT username FROM users WHERE id = ?1")
@@ -270,8 +275,8 @@ pub(super) async fn metadata(
 
     Ok(Json(PublicShare {
         kind,
-        name,
-        owner,
+        name: unlocked.then_some(name),
+        owner: unlocked.then_some(owner),
         requires_password: share.password_hash.is_some(),
         unlocked,
         limited: share.max_downloads.is_some(),
@@ -288,11 +293,13 @@ pub(super) struct UnlockBody {
 
 pub(super) async fn unlock(
     State(state): State<AppState>,
-    Path(token): Path<String>,
+    path: Result<Path<String>, PathRejection>,
     client_ip: ClientIp,
     jar: CookieJar,
-    Json(body): Json<UnlockBody>,
+    body: Result<Json<UnlockBody>, JsonRejection>,
 ) -> AppResult<(CookieJar, StatusCode)> {
+    let Path(token) = path?;
+    let Json(body) = body?;
     let share = load_valid_share(&state, &token).await?;
     let Some(password_hash) = share.password_hash.clone() else {
         return Ok((jar, StatusCode::NO_CONTENT));
@@ -313,10 +320,10 @@ pub(super) struct FolderQuery {
 
 #[derive(Serialize)]
 pub(super) struct Listing {
-    folder: Option<FolderRow>,
+    folder: Crumb,
     breadcrumbs: Vec<Crumb>,
-    folders: Vec<FolderRow>,
-    files: Vec<FileRow>,
+    folders: Vec<Crumb>,
+    files: Vec<PublicFile>,
 }
 
 /// Resolves the requested folder (default: the shared root) inside a folder share.
@@ -338,26 +345,30 @@ async fn requested_folder(
 
 pub(super) async fn listing(
     State(state): State<AppState>,
-    Path(token): Path<String>,
-    Query(query): Query<FolderQuery>,
+    path: Result<Path<String>, PathRejection>,
+    query: Result<Query<FolderQuery>, QueryRejection>,
     jar: CookieJar,
 ) -> AppResult<Json<Listing>> {
+    let Path(token) = path?;
+    let Query(query) = query?;
     let share = load_valid_share(&state, &token).await?;
     require_unlocked(&state, &share, &jar)?;
     let (folder, breadcrumbs) = requested_folder(&state, &share, query.folder_id).await?;
 
-    let folders = sqlx::query_as::<_, FolderRow>(
-        "SELECT * FROM folders WHERE parent_id = ?1 ORDER BY name COLLATE NOCASE, id",
+    let folders = sqlx::query_as::<_, Crumb>(
+        "SELECT id, name FROM folders WHERE parent_id = ?1 ORDER BY name COLLATE NOCASE, id",
     )
     .bind(&folder.id)
     .fetch_all(&state.db)
     .await?;
-    let files = sqlx::query_as::<_, FileRow>("SELECT * FROM files WHERE folder_id = ?1 ORDER BY name COLLATE NOCASE, id")
-        .bind(&folder.id)
-        .fetch_all(&state.db)
-        .await?;
+    let files = sqlx::query_as::<_, PublicFile>(
+        "SELECT id, name, size, mime, sha256, status FROM files WHERE folder_id = ?1 ORDER BY name COLLATE NOCASE, id",
+    )
+    .bind(&folder.id)
+    .fetch_all(&state.db)
+    .await?;
 
-    Ok(Json(Listing { folder: Some(folder), breadcrumbs, folders, files }))
+    Ok(Json(Listing { folder: Crumb { id: folder.id, name: folder.name }, breadcrumbs, folders, files }))
 }
 
 #[derive(Deserialize)]
@@ -367,12 +378,14 @@ pub(super) struct DownloadQuery {
 
 pub(super) async fn download(
     State(state): State<AppState>,
-    Path((token, file_id)): Path<(String, String)>,
-    Query(query): Query<DownloadQuery>,
+    path: Result<Path<(String, String)>, PathRejection>,
+    query: Result<Query<DownloadQuery>, QueryRejection>,
     method: Method,
     jar: CookieJar,
     headers: HeaderMap,
 ) -> AppResult<Response> {
+    let Path((token, file_id)) = path?;
+    let Query(query) = query?;
     let share = load_valid_share(&state, &token).await?;
     require_unlocked(&state, &share, &jar)?;
     let file = shared_file(&state, &share, &file_id).await?;
@@ -415,10 +428,11 @@ async fn serve_shared_file(
 /// cosmetic; tokens never contain a dot).
 pub(super) async fn raw(
     State(state): State<AppState>,
-    Path(token): Path<String>,
+    path: Result<Path<String>, PathRejection>,
     method: Method,
     headers: HeaderMap,
 ) -> AppResult<Response> {
+    let Path(token) = path?;
     let token = token.split_once('.').map_or(token.as_str(), |(token, _ext)| token);
     serve_raw(&state, token, &method, headers).await
 }
@@ -427,10 +441,11 @@ pub(super) async fn raw(
 /// short codes).
 pub(super) async fn raw_named(
     State(state): State<AppState>,
-    Path((token, _filename)): Path<(String, String)>,
+    path: Result<Path<(String, String)>, PathRejection>,
     method: Method,
     headers: HeaderMap,
 ) -> AppResult<Response> {
+    let Path((token, _filename)) = path?;
     serve_raw(&state, &token, &method, headers).await
 }
 
@@ -468,9 +483,10 @@ async fn counted(
 
 pub(super) async fn preview(
     State(state): State<AppState>,
-    Path((token, file_id)): Path<(String, String)>,
+    path: Result<Path<(String, String)>, PathRejection>,
     jar: CookieJar,
 ) -> AppResult<Response> {
+    let Path((token, file_id)) = path?;
     let share = load_valid_share(&state, &token).await?;
     require_unlocked(&state, &share, &jar)?;
     if share.max_downloads.is_some() {
@@ -486,10 +502,12 @@ pub(super) async fn preview(
 
 pub(super) async fn zip(
     State(state): State<AppState>,
-    Path(token): Path<String>,
-    Query(query): Query<FolderQuery>,
+    path: Result<Path<String>, PathRejection>,
+    query: Result<Query<FolderQuery>, QueryRejection>,
     jar: CookieJar,
 ) -> AppResult<Response> {
+    let Path(token) = path?;
+    let Query(query) = query?;
     let share = load_valid_share(&state, &token).await?;
     require_unlocked(&state, &share, &jar)?;
     let (folder, _) = requested_folder(&state, &share, query.folder_id).await?;

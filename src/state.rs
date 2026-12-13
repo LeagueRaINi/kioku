@@ -13,6 +13,7 @@ pub struct Inner {
     pub limiter: crate::auth::RateLimiter,
     pub storage: crate::storage::Storage,
     pub transfer: crate::upload::TransferState,
+    pub reaper: crate::cleanup::Reaper,
     settings: RwLock<Arc<Settings>>,
 }
 
@@ -40,6 +41,7 @@ impl AppState {
             limiter: crate::auth::RateLimiter::new(),
             storage,
             transfer,
+            reaper: crate::cleanup::Reaper::default(),
             settings: RwLock::new(Arc::new(settings)),
         }))
     }

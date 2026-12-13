@@ -4,27 +4,11 @@ use axum::body::Body;
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::Response;
 use http_range_header::RangeUnsatisfiableError;
-use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 
 use crate::error::{AppError, AppResult};
 use crate::models::FileRow;
 use crate::state::AppState;
 use crate::storage::DirectOpts;
-
-/// RFC 5987 `attr-char`s stay literal; everything else is percent-encoded.
-const RFC5987: &AsciiSet = &NON_ALPHANUMERIC
-    .remove(b'!')
-    .remove(b'#')
-    .remove(b'$')
-    .remove(b'&')
-    .remove(b'+')
-    .remove(b'-')
-    .remove(b'.')
-    .remove(b'^')
-    .remove(b'_')
-    .remove(b'`')
-    .remove(b'|')
-    .remove(b'~');
 
 const DOWNLOAD_CSP: &str = "sandbox; default-src 'none'; style-src 'unsafe-inline'";
 
@@ -88,7 +72,7 @@ fn plan(file: &FileRow, headers: &HeaderMap, inline: bool) -> AppResult<Plan> {
         HeaderValue::from_str(&file.mime).unwrap_or_else(|_| HeaderValue::from_static("application/octet-stream")),
     );
     h.insert(header::ETAG, etag_value);
-    h.insert(header::CONTENT_DISPOSITION, content_disposition(&file.name, inline)?);
+    h.insert(header::CONTENT_DISPOSITION, header_value(crate::util::content_disposition(&file.name, inline))?);
     insert_common(h);
     Ok(Plan::Content { head, start, len, inline })
 }
@@ -195,15 +179,4 @@ fn requested_range(headers: &HeaderMap, etag: &str, size: u64) -> Requested {
         Err(RangeUnsatisfiableError::Unsatisfiable) => Requested::Unsatisfiable,
         Err(_) => Requested::Full,
     }
-}
-
-/// `inline`/`attachment` with an ASCII `filename=` fallback and an RFC 5987 `filename*=`.
-fn content_disposition(name: &str, inline: bool) -> AppResult<HeaderValue> {
-    let kind = if inline { "inline" } else { "attachment" };
-    let fallback: String = name
-        .chars()
-        .map(|c| if (c.is_ascii_graphic() || c == ' ') && c != '"' && c != '\\' { c } else { '_' })
-        .collect();
-    let encoded = utf8_percent_encode(name, RFC5987);
-    header_value(format!("{kind}; filename=\"{fallback}\"; filename*=UTF-8''{encoded}"))
 }

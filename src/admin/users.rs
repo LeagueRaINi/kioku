@@ -38,26 +38,13 @@ pub struct UserPatch {
 const STATUSES: [&str; 3] = ["pending", "active", "disabled"];
 const ROLES: [&str; 2] = ["admin", "user"];
 
-fn escape_like(input: &str) -> String {
-    let mut out = String::with_capacity(input.len() + 2);
-    out.push('%');
-    for c in input.chars() {
-        if matches!(c, '%' | '_' | '\\') {
-            out.push('\\');
-        }
-        out.push(c);
-    }
-    out.push('%');
-    out
-}
-
 pub async fn list(
     State(state): State<AppState>,
     _admin: AdminUser,
     query: Result<Query<ListQuery>, QueryRejection>,
 ) -> AppResult<Json<Value>> {
     let Query(query) = query?;
-    let pattern = query.q.as_deref().map(str::trim).filter(|q| !q.is_empty()).map(escape_like);
+    let pattern = query.q.as_deref().map(str::trim).filter(|q| !q.is_empty()).map(crate::util::like_pattern);
     let status = query.status.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned);
     if let Some(status) = &status {
         if !STATUSES.contains(&status.as_str()) {
@@ -193,7 +180,8 @@ pub async fn delete(
     path: Result<Path<String>, PathRejection>,
 ) -> AppResult<StatusCode> {
     let Path(id) = path?;
-    // Guard check and lock-out happen atomically under the write lock taken by BEGIN IMMEDIATE.
+    // One write transaction: the guard checks, the journal of the user's stored objects and the
+    // delete are atomic, so nothing the user owns can appear in between and escape the cleanup.
     let mut tx = state.db.begin_with("BEGIN IMMEDIATE").await?;
     let target: UserRow = sqlx::query_as("SELECT * FROM users WHERE id = ?")
         .bind(&id)
@@ -206,13 +194,11 @@ pub async fn delete(
     if is_active_admin(&target.role, &target.status) && other_active_admins(&mut *tx, &target.id).await? == 0 {
         return Err(last_admin());
     }
-    // Lock the account out first so no new uploads or sessions appear while its data is purged.
-    sqlx::query("UPDATE users SET status = 'disabled' WHERE id = ?").bind(&id).execute(&mut *tx).await?;
-    sqlx::query("DELETE FROM sessions WHERE user_id = ?").bind(&id).execute(&mut *tx).await?;
+    crate::cleanup::doom_user(&mut tx, &id).await?;
+    // Files, folders, uploads, shares, sessions and tokens go with the row (ON DELETE CASCADE).
+    sqlx::query("DELETE FROM users WHERE id = ?").bind(&id).execute(&mut *tx).await?;
     tx.commit().await?;
-
-    crate::files::purge_user_data(&state, &id).await?;
-    sqlx::query("DELETE FROM users WHERE id = ?").bind(&id).execute(&state.db).await?;
+    state.reaper.wake();
     tracing::info!(admin = %admin.username, user = %target.username, "user deleted");
     Ok(StatusCode::NO_CONTENT)
 }

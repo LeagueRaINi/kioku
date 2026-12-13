@@ -134,7 +134,8 @@ fn valid_base_url(url: &str) -> bool {
         && uri.query().is_none()
 }
 
-/// Loads settings; missing or unreadable keys fall back to their defaults.
+/// Loads settings; a missing, unreadable or out-of-range key falls back to its default on its
+/// own (validation has no cross-field rules), so one bad value never resets the others.
 pub async fn load(db: &SqlitePool) -> AppResult<Settings> {
     let rows: Vec<(String, String)> = sqlx::query_as("SELECT key, value FROM settings").fetch_all(db).await?;
     let defaults = Settings::default();
@@ -144,23 +145,27 @@ pub async fn load(db: &SqlitePool) -> AppResult<Settings> {
         Err(e) => return Err(AppError::internal(e)),
     };
     for (key, raw) in rows {
-        let Some(slot) = map.get_mut(&key) else { continue };
-        match serde_json::from_str::<Value>(&raw) {
-            Ok(value) => *slot = value,
-            Err(e) => tracing::warn!("ignoring unreadable setting `{key}`: {e}"),
+        if !map.contains_key(&key) {
+            continue;
+        }
+        let value = match serde_json::from_str::<Value>(&raw) {
+            Ok(value) => value,
+            Err(e) => {
+                tracing::warn!("ignoring unreadable setting `{key}`: {e}");
+                continue;
+            }
+        };
+        let mut candidate = map.clone();
+        candidate.insert(key.clone(), value);
+        let accepted = serde_json::from_value::<Settings>(Value::Object(candidate.clone()))
+            .map_err(|e| e.to_string())
+            .and_then(|settings| settings.validate().map_err(|e| e.message));
+        match accepted {
+            Ok(()) => map = candidate,
+            Err(reason) => tracing::warn!("ignoring stored setting `{key}` ({reason}); using its default"),
         }
     }
-    match serde_json::from_value::<Settings>(Value::Object(map)) {
-        Ok(settings) if settings.validate().is_ok() => Ok(settings),
-        Ok(_) => {
-            tracing::warn!("stored settings are out of range; using defaults");
-            Ok(defaults)
-        }
-        Err(e) => {
-            tracing::warn!("stored settings are invalid ({e}); using defaults");
-            Ok(defaults)
-        }
-    }
+    serde_json::from_value::<Settings>(Value::Object(map)).map_err(AppError::internal)
 }
 
 /// Persists every field as its own row (value JSON-encoded).

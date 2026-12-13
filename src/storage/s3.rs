@@ -20,7 +20,6 @@ use object_store::client::{HttpClient, HttpConnector, HttpRequestBody, ReqwestCo
 use object_store::multipart::{MultipartStore, PartId};
 use object_store::path::Path;
 use object_store::{ClientOptions, GetOptions, ObjectStore, PutOptions, PutPayload, RetryConfig};
-use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 use rusty_s3::{Bucket, Credentials, S3Action, UrlStyle};
 use serde_json::{Map, Value};
 use md5::{Digest, Md5};
@@ -41,21 +40,6 @@ const CONTENT_MD5: &str = "content-md5";
 /// Default and bounds of `direct_link_ttl` (seconds).
 const DIRECT_TTL_DEFAULT: u64 = 300;
 const DIRECT_TTL_RANGE: std::ops::RangeInclusive<u64> = 60..=86_400;
-
-/// RFC 5987 `attr-char`: everything else in `filename*` is percent-encoded.
-const ATTR_CHAR: &AsciiSet = &NON_ALPHANUMERIC
-    .remove(b'!')
-    .remove(b'#')
-    .remove(b'$')
-    .remove(b'&')
-    .remove(b'+')
-    .remove(b'-')
-    .remove(b'.')
-    .remove(b'^')
-    .remove(b'_')
-    .remove(b'`')
-    .remove(b'|')
-    .remove(b'~');
 
 const DIRECT_DOWNLOADS: Field = Field {
     key: "direct_downloads",
@@ -475,18 +459,6 @@ where
     text.parse::<U>().with_context(|| format!("invalid endpoint URL {text}"))
 }
 
-/// `inline`/`attachment` with an ASCII `filename=` fallback and an RFC 5987 `filename*=`;
-/// control characters are dropped, quotes and backslashes replaced in the fallback.
-fn content_disposition(filename: &str, inline: bool) -> String {
-    let kind = if inline { "inline" } else { "attachment" };
-    let name: String = filename.chars().filter(|c| !c.is_control()).collect();
-    let fallback: String = name
-        .chars()
-        .map(|c| if (c.is_ascii_graphic() || c == ' ') && c != '"' && c != '\\' { c } else { '_' })
-        .collect();
-    format!("{kind}; filename=\"{fallback}\"; filename*=UTF-8''{}", utf8_percent_encode(&name, ATTR_CHAR))
-}
-
 fn client(params: &S3Params<'_>, endpoint: &str, options: ClientOptions, retry: RetryConfig) -> anyhow::Result<AmazonS3> {
     AmazonS3Builder::new()
         .with_endpoint(endpoint)
@@ -662,7 +634,7 @@ impl Backend for S3Store {
         let mut action = self.signer.bucket.get_object(Some(&self.signer.credentials), key);
         let query = action.query_mut();
         query.insert("response-content-type", mime);
-        query.insert("response-content-disposition", content_disposition(opts.filename, opts.inline));
+        query.insert("response-content-disposition", crate::util::content_disposition(opts.filename, opts.inline));
         Ok(Some(action.sign(ttl).to_string()))
     }
 

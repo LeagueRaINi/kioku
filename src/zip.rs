@@ -15,7 +15,6 @@ use axum::http::header;
 use axum::response::Response;
 use bytes::Bytes;
 use futures_util::{StreamExt, stream};
-use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 use tokio::io::{AsyncWriteExt, DuplexStream};
 use tokio_util::compat::FuturesAsyncWriteCompatExt;
 use tokio_util::io::ReaderStream;
@@ -41,21 +40,6 @@ const CLASSIC_MAX_ENTRIES: usize = 0xFFFF;
 const CLASSIC_MARGIN: u64 = 1024 * 1024;
 /// Longest entry name (bytes) accepted in an archive.
 const MAX_ENTRY_PATH: usize = 4096;
-
-/// RFC 5987 `attr-char`: everything else is percent-encoded.
-const ATTR_CHAR: &AsciiSet = &NON_ALPHANUMERIC
-    .remove(b'!')
-    .remove(b'#')
-    .remove(b'$')
-    .remove(b'&')
-    .remove(b'+')
-    .remove(b'-')
-    .remove(b'.')
-    .remove(b'^')
-    .remove(b'_')
-    .remove(b'`')
-    .remove(b'|')
-    .remove(b'~');
 
 /// Which files of the subtree go into the archive.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -118,19 +102,10 @@ pub async fn folder_zip_response(state: &AppState, root: &FolderRow, filter: Zip
 
     Response::builder()
         .header(header::CONTENT_TYPE, "application/zip")
-        .header(header::CONTENT_DISPOSITION, attachment_disposition(&format!("{}.zip", root.name)))
+        .header(header::CONTENT_DISPOSITION, crate::util::content_disposition(&format!("{}.zip", root.name), false))
         .header(header::CACHE_CONTROL, "no-store")
         .body(body)
         .map_err(AppError::internal)
-}
-
-/// `attachment; filename="<ascii fallback>"; filename*=UTF-8''<percent-encoded>`.
-fn attachment_disposition(filename: &str) -> String {
-    let fallback: String = filename
-        .chars()
-        .map(|c| if (c.is_ascii_graphic() || c == ' ') && c != '"' && c != '\\' && c != '%' { c } else { '_' })
-        .collect();
-    format!("attachment; filename=\"{fallback}\"; filename*=UTF-8''{}", utf8_percent_encode(filename, ATTR_CHAR))
 }
 
 async fn build_plan(state: &AppState, root: &FolderRow, filter: ZipFilter) -> AppResult<Plan> {

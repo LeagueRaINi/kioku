@@ -57,8 +57,18 @@ pub struct TransferState {
     chunk_slots: Mutex<HashMap<String, usize>>,
     presign_limiter: DefaultKeyedRateLimiter<String>,
     verify_tx: mpsc::UnboundedSender<String>,
-    verify_rx: Mutex<Option<mpsc::UnboundedReceiver<String>>>,
+    recheck_tx: mpsc::UnboundedSender<String>,
+    verify_rx: Mutex<Option<(mpsc::UnboundedReceiver<String>, mpsc::UnboundedReceiver<String>)>>,
     verify_jobs: Mutex<HashMap<String, VerifyJob>>,
+}
+
+/// Who asked for a verification pass.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum VerifyClass {
+    /// A new upload, or one still pending after a restart: served first.
+    Upload,
+    /// A user-requested re-check of a stored file: queued behind uploads, never on every worker.
+    Recheck,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -66,7 +76,7 @@ enum VerifyJob {
     Queued,
     Running,
     /// Re-requested while a pass was running: run once more afterwards.
-    RunningRerun,
+    RunningRerun(VerifyClass),
 }
 
 impl Default for TransferState {
@@ -78,6 +88,7 @@ impl Default for TransferState {
 impl TransferState {
     pub fn new() -> Self {
         let (verify_tx, verify_rx) = mpsc::unbounded_channel();
+        let (recheck_tx, recheck_rx) = mpsc::unbounded_channel();
         Self {
             locks: Mutex::new(HashMap::new()),
             memory: Arc::new(Semaphore::new(MEMORY_BUDGET_MIB)),
@@ -86,25 +97,33 @@ impl TransferState {
                 Quota::per_second(PRESIGN_PER_SECOND).allow_burst(PRESIGN_PER_SECOND),
             ),
             verify_tx,
-            verify_rx: Mutex::new(Some(verify_rx)),
+            recheck_tx,
+            verify_rx: Mutex::new(Some((verify_rx, recheck_rx))),
             verify_jobs: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn verify_queue(&self, class: VerifyClass) -> &mpsc::UnboundedSender<String> {
+        match class {
+            VerifyClass::Upload => &self.verify_tx,
+            VerifyClass::Recheck => &self.recheck_tx,
         }
     }
 
     /// Queue an at-rest verification pass for file `id`. Duplicate requests coalesce; a request
     /// arriving while a pass is running schedules one more pass after it.
-    pub(crate) fn enqueue_verify(&self, id: &str) {
+    pub(crate) fn enqueue_verify(&self, id: &str, class: VerifyClass) {
         let mut jobs = lock(&self.verify_jobs);
         match jobs.get(id).copied() {
             None => {
-                if self.verify_tx.send(id.to_owned()).is_ok() {
+                if self.verify_queue(class).send(id.to_owned()).is_ok() {
                     jobs.insert(id.to_owned(), VerifyJob::Queued);
                 }
             }
             Some(VerifyJob::Running) => {
-                jobs.insert(id.to_owned(), VerifyJob::RunningRerun);
+                jobs.insert(id.to_owned(), VerifyJob::RunningRerun(class));
             }
-            Some(VerifyJob::Queued | VerifyJob::RunningRerun) => {}
+            Some(VerifyJob::Queued | VerifyJob::RunningRerun(_)) => {}
         }
     }
 
@@ -114,7 +133,9 @@ impl TransferState {
 
     fn verify_finished(&self, id: &str) {
         let mut jobs = lock(&self.verify_jobs);
-        if jobs.remove(id) == Some(VerifyJob::RunningRerun) && self.verify_tx.send(id.to_owned()).is_ok() {
+        if let Some(VerifyJob::RunningRerun(class)) = jobs.remove(id)
+            && self.verify_queue(class).send(id.to_owned()).is_ok()
+        {
             jobs.insert(id.to_owned(), VerifyJob::Queued);
         }
     }
@@ -247,8 +268,8 @@ impl UploadView {
 
 /// Requeue files stuck in `verifying`, start the verification workers and the stale-upload purge.
 pub fn spawn_background(state: AppState) {
-    if let Some(rx) = lock(&state.transfer.verify_rx).take() {
-        tokio::spawn(verify::run_workers(state.clone(), rx));
+    if let Some((uploads, rechecks)) = lock(&state.transfer.verify_rx).take() {
+        tokio::spawn(verify::run_workers(state.clone(), uploads, rechecks));
     }
     let requeue_state = state.clone();
     tokio::spawn(async move {
@@ -287,7 +308,7 @@ async fn requeue(state: &AppState) -> AppResult<()> {
                 .execute(&state.db)
                 .await?;
         } else {
-            state.transfer.enqueue_verify(&id);
+            state.transfer.enqueue_verify(&id, VerifyClass::Upload);
             requeued += 1;
         }
     }
@@ -342,11 +363,9 @@ async fn discard_stored(state: &AppState, backend: &str, id: &str, session: Opti
 
 /// Discard the stored data of an upload whose row was already deleted (folder/user deletion).
 /// Waits for in-flight chunk writes so nothing lands after the abort.
-pub(crate) async fn abort_orphaned(state: &AppState, backend: &str, id: &str, session: Option<&str>) {
+pub(crate) async fn abort_orphaned(state: &AppState, backend: &str, id: &str, session: Option<&str>) -> AppResult<()> {
     let _lock = state.transfer.write_lock(id).await;
-    if let Err(e) = discard_stored(state, backend, id, session).await {
-        tracing::warn!(upload = %id, "failed to discard upload in storage: {e}");
-    }
+    discard_stored(state, backend, id, session).await
 }
 
 pub fn router() -> Router<AppState> {
@@ -433,10 +452,10 @@ fn choose_chunk_size(size: u64, configured: i64) -> AppResult<(i64, i64)> {
         if count <= MAX_CHUNKS {
             return Ok((chunk_size, count as i64));
         }
-        chunk_size *= 2;
-        if chunk_size > MAX_CHUNK_SIZE {
+        if chunk_size >= MAX_CHUNK_SIZE {
             return Err(AppError::new(StatusCode::PAYLOAD_TOO_LARGE, "file_too_large", "File is too large"));
         }
+        chunk_size = (chunk_size * 2).min(MAX_CHUNK_SIZE);
     }
 }
 
@@ -905,17 +924,12 @@ async fn complete_inner(
             .await?;
         Completion::ReadBack
     };
-    let file = match finalize_upload(state, &upload, &root.to_hex(), sha256_hex.as_deref(), completion).await {
-        Ok(file) => file,
-        Err(e) => {
-            if let Err(delete_err) = state.storage.delete(&upload.backend, &upload.id).await {
-                tracing::warn!(file = %upload.id, "failed to delete object after failed completion: {delete_err}");
-            }
-            return Err(e);
-        }
-    };
+    // If this fails the assembled object stays: `finish_upload` is idempotent, so a retried
+    // completion picks it up, and whatever removes the upload (cancel, purge, folder or user
+    // deletion) removes the object with it.
+    let file = finalize_upload(state, &upload, &root.to_hex(), sha256_hex.as_deref(), completion).await?;
     if file.status == "verifying" {
-        state.transfer.enqueue_verify(&file.id);
+        state.transfer.enqueue_verify(&file.id, VerifyClass::Upload);
     }
     Ok(file)
 }

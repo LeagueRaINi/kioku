@@ -6,8 +6,6 @@ mod serve;
 pub use preview::preview_file;
 pub use serve::{head_file, serve_file};
 
-use std::collections::HashSet;
-
 use axum::extract::rejection::{JsonRejection, PathRejection, QueryRejection};
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
@@ -18,10 +16,12 @@ use serde::{Deserialize, Serialize};
 use sqlx::{SqliteConnection, SqlitePool};
 
 use crate::auth::{AdminUser, AuthUser};
+use crate::cleanup;
 use crate::error::{AppError, AppResult};
 use crate::models::{FileRow, FolderRow};
 use crate::state::AppState;
-use crate::util::{double_option, new_id, now};
+use crate::upload::VerifyClass;
+use crate::util::{double_option, like_pattern, new_id, now};
 
 const SEARCH_LIMIT: i64 = 200;
 /// Highest `name (n).ext` suffix tried before giving up.
@@ -89,18 +89,24 @@ pub(crate) async fn owned_folder_exists(conn: &mut SqliteConnection, owner_id: &
     Ok(found > 0)
 }
 
+// Name lookups spell the parent as `COALESCE(parent, '')`, exactly like the unique indexes
+// `files_unique_name` / `folders_unique_name`, so SQLite answers them from those indexes instead
+// of walking every entry of the folder.
+
 pub(crate) async fn find_folder(
     conn: &mut SqliteConnection,
     owner_id: &str,
     parent_id: Option<&str>,
     name: &str,
 ) -> AppResult<Option<String>> {
-    Ok(sqlx::query_scalar::<_, String>("SELECT id FROM folders WHERE owner_id = ? AND parent_id IS ? AND name = ?")
-        .bind(owner_id)
-        .bind(parent_id)
-        .bind(name)
-        .fetch_optional(&mut *conn)
-        .await?)
+    Ok(sqlx::query_scalar::<_, String>(
+        "SELECT id FROM folders WHERE owner_id = ? AND COALESCE(parent_id, '') = COALESCE(?, '') AND name = ?",
+    )
+    .bind(owner_id)
+    .bind(parent_id)
+    .bind(name)
+    .fetch_optional(&mut *conn)
+    .await?)
 }
 
 /// Whether a file or folder named `name` exists in `parent_id` (ignoring the item `exclude_id`).
@@ -112,8 +118,10 @@ pub(crate) async fn name_taken(
     exclude_id: Option<&str>,
 ) -> AppResult<bool> {
     let taken = sqlx::query_scalar::<_, i64>(
-        "SELECT EXISTS(SELECT 1 FROM files WHERE owner_id = ? AND folder_id IS ? AND name = ? AND id IS NOT ?) \
-         OR EXISTS(SELECT 1 FROM folders WHERE owner_id = ? AND parent_id IS ? AND name = ? AND id IS NOT ?)",
+        "SELECT EXISTS(SELECT 1 FROM files WHERE owner_id = ? AND COALESCE(folder_id, '') = COALESCE(?, '') \
+                       AND name = ? AND id IS NOT ?) \
+         OR EXISTS(SELECT 1 FROM folders WHERE owner_id = ? AND COALESCE(parent_id, '') = COALESCE(?, '') \
+                   AND name = ? AND id IS NOT ?)",
     )
     .bind(owner_id)
     .bind(parent_id)
@@ -168,104 +176,8 @@ pub async fn used_bytes(db: &SqlitePool, user_id: &str) -> AppResult<i64> {
     used_bytes_conn(&mut conn, user_id).await
 }
 
-fn like_pattern(q: &str) -> String {
-    let mut pattern = String::with_capacity(q.len() + 2);
-    pattern.push('%');
-    for c in q.chars() {
-        if matches!(c, '%' | '_' | '\\') {
-            pattern.push('\\');
-        }
-        pattern.push(c);
-    }
-    pattern.push('%');
-    pattern
-}
-
 fn non_empty(value: Option<String>) -> Option<String> {
     value.filter(|v| !v.trim().is_empty())
-}
-
-/// Stored objects whose rows are being deleted; removed from storage after the commit.
-#[derive(Default)]
-struct Doomed {
-    files: Vec<(String, String)>,
-    uploads: Vec<(String, String, Option<String>)>,
-}
-
-impl Doomed {
-    /// Collect everything stored under the folder subtree rooted at `folder_id`.
-    async fn collect_subtree(&mut self, conn: &mut SqliteConnection, folder_id: &str) -> AppResult<()> {
-        let files = sqlx::query_as::<_, (String, String)>(
-            "WITH RECURSIVE sub(id) AS (SELECT ? UNION SELECT f.id FROM folders f JOIN sub ON f.parent_id = sub.id) \
-             SELECT backend, id FROM files WHERE folder_id IN (SELECT id FROM sub)",
-        )
-        .bind(folder_id)
-        .fetch_all(&mut *conn)
-        .await?;
-        let uploads = sqlx::query_as::<_, (String, String, Option<String>)>(
-            "WITH RECURSIVE sub(id) AS (SELECT ? UNION SELECT f.id FROM folders f JOIN sub ON f.parent_id = sub.id) \
-             SELECT backend, id, backend_upload_id FROM uploads WHERE folder_id IN (SELECT id FROM sub)",
-        )
-        .bind(folder_id)
-        .fetch_all(&mut *conn)
-        .await?;
-        self.files.extend(files);
-        self.uploads.extend(uploads);
-        Ok(())
-    }
-
-    /// Removes the objects from storage; detached so a dropped connection cannot cut it short.
-    async fn cleanup(self, state: &AppState) {
-        let state = state.clone();
-        if let Err(e) = tokio::spawn(async move { self.discard(&state).await }).await {
-            tracing::error!("storage cleanup task failed: {e}");
-        }
-    }
-
-    async fn discard(self, state: &AppState) {
-        let mut seen = HashSet::new();
-        for (backend, id) in self.files {
-            if seen.insert(id.clone()) {
-                if let Err(e) = state.storage.delete(&backend, &id).await {
-                    tracing::warn!(file = %id, "failed to delete stored object: {e}");
-                }
-            }
-        }
-        for (backend, id, session) in self.uploads {
-            if seen.insert(id.clone()) {
-                crate::upload::abort_orphaned(state, &backend, &id, session.as_deref()).await;
-            }
-        }
-    }
-}
-
-/// Removes all blobs, unfinished uploads, and files/uploads/folders/shares rows of the user.
-/// The caller deletes the user row.
-pub async fn purge_user_data(state: &AppState, user_id: &str) -> AppResult<()> {
-    let mut tx = state.db.begin_with("BEGIN IMMEDIATE").await?;
-    let doomed = Doomed {
-        files: sqlx::query_as::<_, (String, String)>("SELECT backend, id FROM files WHERE owner_id = ?")
-            .bind(user_id)
-            .fetch_all(&mut *tx)
-            .await?,
-        uploads: sqlx::query_as::<_, (String, String, Option<String>)>(
-            "SELECT backend, id, backend_upload_id FROM uploads WHERE owner_id = ?",
-        )
-        .bind(user_id)
-        .fetch_all(&mut *tx)
-        .await?,
-    };
-    for sql in [
-        "DELETE FROM shares WHERE owner_id = ?",
-        "DELETE FROM files WHERE owner_id = ?",
-        "DELETE FROM uploads WHERE owner_id = ?",
-        "DELETE FROM folders WHERE owner_id = ?",
-    ] {
-        sqlx::query(sql).bind(user_id).execute(&mut *tx).await?;
-    }
-    tx.commit().await?;
-    doomed.cleanup(state).await;
-    Ok(())
 }
 
 /// File visible to `user`: own, or any when admin. Others get 404.
@@ -442,7 +354,6 @@ async fn bulk_delete(
 ) -> AppResult<StatusCode> {
     let Json(req) = body?;
     let mut tx = state.db.begin_with("BEGIN IMMEDIATE").await?;
-    let mut doomed = Doomed::default();
     for id in &req.file_ids {
         let backend = sqlx::query_scalar::<_, String>("SELECT backend FROM files WHERE id = ? AND owner_id = ?")
             .bind(id)
@@ -450,7 +361,7 @@ async fn bulk_delete(
             .fetch_optional(&mut *tx)
             .await?
             .ok_or_else(|| AppError::not_found("File not found"))?;
-        doomed.files.push((backend, id.clone()));
+        cleanup::doom_file(&mut tx, &backend, id).await?;
     }
     for id in &req.folder_ids {
         if !owned_folder_exists(&mut tx, &user.id, id).await? {
@@ -458,14 +369,14 @@ async fn bulk_delete(
         }
     }
     for id in &req.folder_ids {
-        doomed.collect_subtree(&mut tx, id).await?;
+        cleanup::doom_subtree(&mut tx, id).await?;
         sqlx::query("DELETE FROM folders WHERE id = ?").bind(id).execute(&mut *tx).await?;
     }
     for id in &req.file_ids {
         sqlx::query("DELETE FROM files WHERE id = ?").bind(id).execute(&mut *tx).await?;
     }
     tx.commit().await?;
-    doomed.cleanup(&state).await;
+    state.reaper.wake();
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -581,11 +492,10 @@ async fn delete_folder(
     if !owned_folder_exists(&mut tx, &user.id, &id).await? {
         return Err(AppError::not_found("Folder not found"));
     }
-    let mut doomed = Doomed::default();
-    doomed.collect_subtree(&mut tx, &id).await?;
+    cleanup::doom_subtree(&mut tx, &id).await?;
     sqlx::query("DELETE FROM folders WHERE id = ?").bind(&id).execute(&mut *tx).await?;
     tx.commit().await?;
-    doomed.cleanup(&state).await;
+    state.reaper.wake();
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -662,15 +572,17 @@ async fn delete_file(
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// Deletes a file's row (its shares go with it) and then its stored object. No authorization check.
+/// Deletes a file's row (its shares go with it) and schedules the removal of its stored object.
+/// No authorization check.
 pub async fn delete_file_row(state: &AppState, file: &FileRow) -> AppResult<()> {
-    let deleted = sqlx::query("DELETE FROM files WHERE id = ?").bind(&file.id).execute(&state.db).await?;
+    let mut tx = state.db.begin_with("BEGIN IMMEDIATE").await?;
+    let deleted = sqlx::query("DELETE FROM files WHERE id = ?").bind(&file.id).execute(&mut *tx).await?;
     if deleted.rows_affected() == 0 {
         return Err(AppError::not_found("File not found"));
     }
-    if let Err(e) = state.storage.delete(&file.backend, &file.id).await {
-        tracing::warn!(file = %file.id, "failed to delete stored object: {e}");
-    }
+    cleanup::doom_file(&mut tx, &file.backend, &file.id).await?;
+    tx.commit().await?;
+    state.reaper.wake();
     Ok(())
 }
 
@@ -682,7 +594,7 @@ async fn verify_file(
     let Path(id) = path?;
     let file = visible_file(&state, &user, &id).await?;
     sqlx::query("UPDATE files SET status = 'verifying' WHERE id = ?").bind(&file.id).execute(&state.db).await?;
-    state.transfer.enqueue_verify(&file.id);
+    state.transfer.enqueue_verify(&file.id, VerifyClass::Recheck);
     Ok((StatusCode::ACCEPTED, Json(FileRow { status: "verifying".to_owned(), ..file })))
 }
 

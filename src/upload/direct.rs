@@ -166,6 +166,9 @@ fn bare_etag(etag: &str) -> String {
 /// count and root hash were checked: `ListParts` before completing (missing, mis-sized or
 /// unexpected-ETag parts are un-received, 409), `CompleteMultipartUpload`, then the object's size
 /// (mismatch: object and upload dropped, 422) and its ETag against the part MD5s.
+///
+/// A retry after a completion whose database step never happened finds the session consumed and
+/// the object assembled: the part listing is skipped and the size and ETag checks decide.
 pub(super) async fn finish_object_store(
     state: &AppState,
     upload: &UploadRow,
@@ -184,21 +187,31 @@ pub(super) async fn finish_object_store(
             .backend_upload_id
             .as_deref()
             .ok_or_else(|| AppError::internal(format!("object-store upload {} has no multipart session", upload.id)))?;
-        let listed: HashMap<u32, PartInfo> = state
-            .storage
-            .list_parts(&upload.backend, &upload.id, session)
-            .await?
-            .into_iter()
-            .map(|part| (part.index, part))
-            .collect();
-        for chunk in chunks {
-            let index = u32::try_from(chunk.idx).map_err(AppError::internal)?;
-            let intact = listed.get(&index).is_some_and(|part| {
-                part.size == chunk_len(upload, index)
-                    && chunk.part_id.as_deref().is_some_and(|committed| bare_etag(committed) == bare_etag(&part.etag))
-            });
-            if !intact {
-                bad.push(chunk.idx);
+        let listed: Option<HashMap<u32, PartInfo>> =
+            match state.storage.list_parts(&upload.backend, &upload.id, session).await {
+                Ok(parts) => Some(parts.into_iter().map(|part| (part.index, part)).collect()),
+                // The bucket forgets a session once its object is assembled.
+                Err(gone) if gone.status == StatusCode::NOT_FOUND => {
+                    if state.storage.object_checksum(&upload.backend, &upload.id).await.is_err() {
+                        return Err(gone);
+                    }
+                    None
+                }
+                Err(e) => return Err(e),
+            };
+        if let Some(listed) = &listed {
+            for chunk in chunks {
+                let index = u32::try_from(chunk.idx).map_err(AppError::internal)?;
+                let intact = listed.get(&index).is_some_and(|part| {
+                    part.size == chunk_len(upload, index)
+                        && chunk
+                            .part_id
+                            .as_deref()
+                            .is_some_and(|committed| bare_etag(committed) == bare_etag(&part.etag))
+                });
+                if !intact {
+                    bad.push(chunk.idx);
+                }
             }
         }
     }

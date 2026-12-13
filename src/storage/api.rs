@@ -271,6 +271,11 @@ async fn remove(
             ),
         ));
     }
+    // Deletions still journaled for this backend can no longer be carried out without it.
+    sqlx::query("DELETE FROM pending_deletes WHERE backend = ?")
+        .bind(&id)
+        .execute(&mut *tx)
+        .await?;
     sqlx::query("DELETE FROM storage_backends WHERE id = ?")
         .bind(&id)
         .execute(&mut *tx)

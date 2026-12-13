@@ -33,6 +33,7 @@ pub async fn public_config(State(state): State<AppState>) -> AppResult<Json<serd
         "site_name": settings.site_name,
         "registration_enabled": settings.registration_enabled,
         "public_shares_enabled": settings.public_shares_enabled,
+        "max_share_days": settings.max_share_days,
     })))
 }
 

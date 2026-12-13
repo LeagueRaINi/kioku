@@ -8,6 +8,7 @@ use axum::response::{IntoResponse, Response};
 use crate::error::AppResult;
 use crate::models::FileRow;
 use crate::state::AppState;
+use crate::util::escape_html;
 
 /// Strict CSP of the deletion pages: no scripts or external resources, inline styles only, and
 /// forms may only post back to this origin.
@@ -109,21 +110,6 @@ fn page(state: &AppState, status: StatusCode, title: &str, body: &str) -> Respon
         html,
     )
         .into_response()
-}
-
-fn escape_html(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    for c in text.chars() {
-        match c {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '"' => out.push_str("&quot;"),
-            '\'' => out.push_str("&#39;"),
-            _ => out.push(c),
-        }
-    }
-    out
 }
 
 /// Human-readable binary size, e.g. `1.4 MiB (1468006 bytes)`.
