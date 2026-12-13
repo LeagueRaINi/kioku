@@ -276,11 +276,13 @@ export function mount(root, ctx) {
   }
 
   async function verify(rec) {
-    const name = rec.file.name;
+    const { id, name } = rec.file;
     if (!(await confirmVerify(rec.file))) return;
     try {
-      const file = await post(`${filePath(rec.file.id)}/verify`);
-      applyFile(rec, { ...rec.file, ...file, status: 'verifying' });
+      const file = await post(`${filePath(id)}/verify`);
+      // A background re-render may have replaced the row records meanwhile: resolve the current one.
+      const cur = rows.get(id);
+      if (cur) applyFile(cur, { ...cur.file, ...file, status: 'verifying' });
       toast.success(`Re-verifying “${name}”.`);
       if (!pollTimer) schedulePoll();
     } catch (err) {
@@ -301,13 +303,8 @@ export function mount(root, ctx) {
     try {
       await del(filePath(f.id));
       toast.success(`“${f.name}” deleted.`);
-      items = items.filter((x) => x.id !== f.id);
-      total = Math.max(0, total - 1);
-      if (!items.length && total > 0) load();
-      else {
-        render();
-        schedulePoll();
-      }
+      // Refetch: the rows after the deleted one shifted up, across the page boundary too.
+      if (!disposed) load();
     } catch (err) {
       toast.error(err);
     }

@@ -27,6 +27,11 @@ export function formatBytes(bytes) {
     v /= 1024;
     i += 1;
   }
+  // Would round up to 1,024 of this unit: roll over to the next one instead.
+  if (v >= 1023.5 && i < UNITS.length - 1) {
+    v /= 1024;
+    i += 1;
+  }
   const digits = i === 0 ? 0 : v < 10 ? 2 : v < 100 ? 1 : 0;
   return `${nf(digits).format(v)} ${UNITS[i]}`;
 }

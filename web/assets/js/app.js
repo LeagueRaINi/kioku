@@ -6,6 +6,7 @@ import { initTheme } from './theme.js';
 import { route, matchRoute, navigate, startRouter } from './router.js';
 import { sessionExpired } from './session.js';
 import { createShell } from './components/shell.js';
+import { closeMenu } from './components/menu.js';
 import { createUploadPanel } from './upload/panel.js';
 import { dragHasFiles } from './upload/sources.js';
 import { emptyState, errorState, linkButton, setTitle, spinner } from './components/ui.js';
@@ -40,6 +41,9 @@ let renderSeq = 0;
 let pageField = null;
 
 function teardown() {
+  // Menus, dialogs and the viewer hold closures over the view: none may outlive it.
+  closeMenu();
+  for (const dialog of document.querySelectorAll('dialog[open]')) dialog.close();
   current.controller?.abort(superseded('View closed'));
   try {
     current.cleanup?.();

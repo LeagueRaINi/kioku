@@ -53,7 +53,8 @@ export function mount(root, ctx) {
     return h('p', { class: 'share-card__meta muted' }, parts.map((p, i) => (i ? [h('span', { class: 'dot', 'aria-hidden': 'true' }, '·'), p] : p)));
   }
 
-  function renderLocked(info) {
+  // The server withholds the share's name and owner until it is unlocked.
+  function renderLocked() {
     setTitle('Password required');
     const pw = passwordField({ autocomplete: 'off', required: true, maxlength: '256' });
     const err = formError();
@@ -91,7 +92,7 @@ export function mount(root, ctx) {
         { class: 'share-card share-lock', 'data-solid': '' },
         h('div', { class: 'share-lock__icon' }, icon('lock', { size: 20 })),
         h('h1', { class: 'share-card__title' }, 'This share is protected'),
-        h('p', { class: 'muted' }, h('strong', null, info.owner), ` shared a ${info.kind} with you: `, h('strong', null, info.name)),
+        h('p', { class: 'muted' }, 'Enter the password you were given to open it.'),
         form,
       ),
     );
@@ -230,7 +231,7 @@ export function mount(root, ctx) {
       vlist.setItems(items);
     } catch (err) {
       if (err.name === 'AbortError' || signal.aborted) return;
-      if (err.status === 401) renderLocked(info);
+      if (err.status === 401) renderLocked();
       else if (err.status === 404) {
         if (folderParam) mountEl(stateEl, emptyState({ icon: 'folder', title: 'Folder not found', text: 'This folder is not part of the share.', actions: [linkButton({ label: 'Back to share', href: shareHref(null) })] }));
         else unavailable();
@@ -246,7 +247,7 @@ export function mount(root, ctx) {
       const info = await get(base, { signal });
       limited = !!info.limited;
       if (signal.aborted) return;
-      if (info.requires_password && !info.unlocked) renderLocked(info);
+      if (info.requires_password && !info.unlocked) renderLocked();
       else if (info.kind === 'file' && info.file) renderFile(info);
       else if (info.kind === 'folder') renderFolder(info);
       else unavailable();

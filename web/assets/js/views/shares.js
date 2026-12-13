@@ -1,12 +1,14 @@
 // /shares — the signed-in user's share links. Also exports the share-row helpers reused by /admin/shares.
 import { h, mount as setChildren } from '../dom.js';
-import { get, del } from '../api.js';
+import { get, del, qs, superseded } from '../api.js';
 import { icon, fileIconName } from '../icons.js';
 import { formatBytes, formatDate, formatDateTime, formatNumber, pluralize } from '../format.js';
 import { badge, button, copyButton, emptyState, errorState, linkButton, pageHeader, setTitle, skeletonRows, withBusy } from '../components/ui.js';
 import { confirmDialog } from '../components/dialog.js';
 import { toast } from '../components/toast.js';
 import { canNativeShare, nativeShare } from '../pwa.js';
+
+export const SHARES_PER_PAGE = 100;
 
 /** Absolute public URL of a share. */
 export function shareLink(share) {
@@ -98,6 +100,15 @@ export function shareActionsCell(share, onRevoked) {
   );
 }
 
+/** Previous/Next pager under a share table (same controls as /admin/files). `count` = rows on this page. */
+export function sharePagination({ page, count, total, goTo }) {
+  const first = (page - 1) * SHARES_PER_PAGE;
+  const end = Math.min(total, first + count);
+  const prev = button({ label: 'Previous', icon: 'chevron-left', size: 'sm', disabled: page <= 1, onClick: () => goTo(page - 1) });
+  const next = button({ label: 'Next', icon: 'chevron-right', size: 'sm', disabled: end >= total, onClick: () => goTo(page + 1) });
+  return h('nav', { class: 'pagination', 'aria-label': 'Pagination' }, prev, h('span', { class: 'num muted' }, `${formatNumber(first + 1)}–${formatNumber(end)} of ${formatNumber(total)}`), next);
+}
+
 async function revokeShare(share, btn, onRevoked) {
   const ok = await confirmDialog({
     title: 'Revoke share link?',
@@ -119,6 +130,9 @@ async function revokeShare(share, btn, onRevoked) {
 export function mount(root, ctx) {
   setTitle('Shares');
   let items = [];
+  let total = 0;
+  let page = Math.max(1, Number.parseInt(ctx.query.get('page') ?? '1', 10) || 1);
+  let controller = null;
 
   const refreshBtn = button({ label: 'Refresh', icon: 'refresh', onClick: () => withBusy(refreshBtn, load) });
   const countEl = h('span', { class: 'muted num' });
@@ -135,13 +149,31 @@ export function mount(root, ctx) {
     ),
   );
 
+  function syncUrl() {
+    history.replaceState(history.state, '', location.pathname + qs({ page: page > 1 ? page : '' }));
+  }
+
   async function load() {
+    if (ctx.signal.aborted) return;
+    controller?.abort(superseded());
+    const ctl = new AbortController();
+    controller = ctl;
+    content.classList.add('adm-busy');
+    content.setAttribute('aria-busy', 'true');
     try {
-      const res = await get('/api/shares', { signal: ctx.signal });
+      const res = await get(`/api/shares${qs({ limit: SHARES_PER_PAGE, offset: (page - 1) * SHARES_PER_PAGE })}`, { signal: ctl.signal });
+      const lastPage = Math.max(1, Math.ceil(res.total / SHARES_PER_PAGE));
+      if (page > lastPage) {
+        // The page emptied (its last link was revoked or expired away): step back.
+        page = lastPage;
+        syncUrl();
+        return load();
+      }
       items = res.items;
+      total = res.total;
       render();
     } catch (err) {
-      if (ctx.signal.aborted) return;
+      if (ctl.signal.aborted) return;
       countEl.textContent = '';
       setChildren(
         content,
@@ -150,11 +182,24 @@ export function mount(root, ctx) {
           load();
         }),
       );
+    } finally {
+      if (controller === ctl) {
+        controller = null;
+        content.classList.remove('adm-busy');
+        content.removeAttribute('aria-busy');
+      }
     }
   }
 
+  function goTo(p) {
+    page = Math.max(1, p);
+    syncUrl();
+    load();
+    root.scrollTo?.({ top: 0 });
+  }
+
   function render() {
-    countEl.textContent = items.length ? pluralize(items.length, 'link') : '';
+    countEl.textContent = total ? pluralize(total, 'link') : '';
     if (!items.length) {
       setChildren(
         content,
@@ -167,24 +212,14 @@ export function mount(root, ctx) {
       );
       return;
     }
-    setChildren(content, h('div', { class: 'table-wrap' }, h('table', { class: 'table' }, shareHead(false), h('tbody', null, items.map(row)))));
+    setChildren(content, h('div', { class: 'table-wrap' }, h('table', { class: 'table' }, shareHead(false), h('tbody', null, items.map(row)))), sharePagination({ page, count: items.length, total, goTo }));
   }
 
+  // Revoking shifts the following links up across the page boundary: refetch the page.
   function row(share) {
-    const tr = h(
-      'tr',
-      null,
-      shareTargetCell(share),
-      shareInfoCells(share),
-      shareActionsCell(share, () => {
-        items = items.filter((s) => s.id !== share.id);
-        tr.remove();
-        if (items.length) countEl.textContent = pluralize(items.length, 'link');
-        else render();
-      }),
-    );
-    return tr;
+    return h('tr', null, shareTargetCell(share), shareInfoCells(share), shareActionsCell(share, load));
   }
 
   load();
+  return () => controller?.abort(superseded('View closed'));
 }

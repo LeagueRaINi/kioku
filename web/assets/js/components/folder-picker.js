@@ -14,6 +14,8 @@ import { emit } from '../state.js';
 export function pickFolder({ title = 'Move to…', confirmLabel = 'Move here', startId = null, excludeIds = new Set() } = {}) {
   let currentId = startId;
   let currentName = 'My files';
+  // False while a listing is loading or failed: `currentId` is then not the folder the user asked for.
+  let ready = false;
   let controller = null;
 
   const crumbs = h('nav', { class: 'picker__crumbs', 'aria-label': 'Location' });
@@ -26,12 +28,14 @@ export function pickFolder({ title = 'Move to…', confirmLabel = 'Move here', s
     controller?.abort(superseded());
     controller = new AbortController();
     const { signal } = controller;
+    ready = false;
     mount(status, h('div', { class: 'picker__loading' }, spinner(20)));
     list.replaceChildren();
     try {
       const listing = await get(`/api/fs${qs({ folder_id: id })}`, { signal });
       currentId = listing.folder ? listing.folder.id : null;
       currentName = listing.folder ? listing.folder.name : 'My files';
+      ready = true;
       renderCrumbs(listing.breadcrumbs || []);
       status.replaceChildren();
       const folders = [...listing.folders].sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: 'base' }));
@@ -73,6 +77,7 @@ export function pickFolder({ title = 'Move to…', confirmLabel = 'Move here', s
   }
 
   async function createFolder() {
+    if (!ready) return;
     const name = await promptDialog({
       title: 'New folder',
       label: 'Folder name',
@@ -92,7 +97,7 @@ export function pickFolder({ title = 'Move to…', confirmLabel = 'Move here', s
     content,
     actions: [
       { label: 'Cancel', variant: 'ghost', value: null },
-      { label: confirmLabel, submit: true, icon: 'folder-move', onClick: () => ({ id: currentId, name: currentName }) },
+      { label: confirmLabel, submit: true, icon: 'folder-move', onClick: () => (ready ? { id: currentId, name: currentName } : false) },
     ],
     onClose: () => controller?.abort(superseded('Picker closed')),
   });

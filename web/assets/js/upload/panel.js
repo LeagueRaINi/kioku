@@ -54,7 +54,7 @@ function taskMeta(t) {
     case 'finalizing':
       return 'Finishing checksums and assembling…';
     case 'verifying':
-      return 'Server is re-reading the stored file…';
+      return t.unverified ? 'Stored — the server has not verified it yet; see its status in Files' : 'Server is re-reading the stored file…';
     case 'verified':
       return `${formatBytes(t.size)} · integrity verified`;
     case 'corrupt':
@@ -303,12 +303,12 @@ export function createUploadPanel() {
     text(r.name, item.nested ? t.path.slice(t.path.indexOf('/') + 1) : t.name);
     r.name.title = t.path;
     if (t.state === 'uploading') tweenNumber(r.state, t.progress, formatPercent, `t${t.id}`);
-    else plainText(r.state, STATE_LABEL[t.state]);
+    else plainText(r.state, t.unverified ? 'Verification pending' : STATE_LABEL[t.state]);
     setProgress(r.bar, t.progress, STATE_TONE[t.state] ?? '', t.state === 'uploading');
     // Terminal states snap to their final value instead of easing there.
     r.bar.classList.toggle('is-snap', t.state !== 'uploading');
     el.classList.toggle('is-flash', t === flashTask && performance.now() < flashUntil);
-    r.bar.classList.toggle('progress--indeterminate', t.state === 'verifying' || t.state === 'finalizing' || t.state === 'preparing');
+    r.bar.classList.toggle('progress--indeterminate', (t.state === 'verifying' && !t.unverified) || t.state === 'finalizing' || t.state === 'preparing');
     text(r.meta, taskMeta(t));
     r.meta.title = t.state === 'failed' ? t.error : '';
     r.meta.classList.toggle('is-error', t.state === 'failed' || t.state === 'corrupt');
@@ -393,7 +393,8 @@ export function createUploadPanel() {
 
     pauseAllBtn.hidden = !busy;
     resumeAllBtn.hidden = busy > 0 || !(paused || failed);
-    closeBtn.hidden = busy > 0 || paused > 0;
+    // Failed uploads still hold a server session: they stay in view until retried or canceled.
+    closeBtn.hidden = busy > 0 || paused > 0 || failed > 0;
     if (!collapsed) vlist.refresh();
   }
 

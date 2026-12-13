@@ -6,7 +6,7 @@
 
 import { get, post, del, ApiError, parseErrorBody, errorMessage, notifyUnauthorized } from '../api.js';
 import { storageGet, storageSet } from '../dom.js';
-import { emit, refreshUsageSoon } from '../state.js';
+import { store, emit, refreshUsageSoon } from '../state.js';
 import { HashPool, FileSha256, HashError, hexToBytes } from './hash-pool.js';
 
 const MAX_ACTIVE_FILES = 3;
@@ -14,6 +14,10 @@ const MAX_INFLIGHT = 4;
 const MAX_BUFFERS = 6;
 const MAX_ATTEMPTS = 6;
 const MAX_POLLS = 4;
+const MAX_RESYNCS = 3;
+// Verification polling stops after this long plus the time to re-read the file at 4 MiB/s.
+const VERIFY_WAIT = 10 * 60 * 1000;
+const VERIFY_BYTES_PER_MS = (4 * 1024 * 1024) / 1000;
 const RESUME_KEY = 'kioku.uploads.resume';
 const RESUME_MAX_AGE = 7 * 86400 * 1000;
 
@@ -33,6 +37,12 @@ class StaleError extends Error {
 function isRetryable(err) {
   if (!(err instanceof ApiError)) return false;
   return err.status === 0 || err.status === 408 || err.status === 425 || err.status === 429 || err.status >= 500;
+}
+
+/** For `.catch`: a 404 answer becomes null, every other error is rethrown. */
+function notFound(err) {
+  if (err.status === 404) return null;
+  throw err;
 }
 
 function backoff(attempt) {
@@ -117,10 +127,13 @@ export class UploadTask {
     this.fileRecord = null;
     this.pollDelay = 1000;
     this.nextPoll = 0;
+    this.pollUntil = 0;
+    this.unverified = false; // polling stopped while the server still reported `verifying`
     this.polling = false;
     this.direct = false; // chunks go browser → bucket (presign / PUT / commit)
     this.bucketChecksums = false; // the bucket verifies on upload; completion comes back `verified`
     this.shaJob = null; // whole-file SHA-256 {promise, cancel}
+    this.resyncs = 0; // consecutive `incomplete_upload` answers to `complete`
   }
 
   /** Bytes transferred (confirmed + in flight), for progress. */
@@ -238,6 +251,7 @@ export class UploadManager extends EventTarget {
       if (existing) {
         if (existing.state === 'paused' || existing.state === 'failed') {
           existing.file = file;
+          this.dropSha(existing);
           this.resume(existing);
           resumed++;
         } else skipped++;
@@ -293,14 +307,16 @@ export class UploadManager extends EventTarget {
   cancel(task) {
     if (!CANCELABLE.has(task.state)) return;
     this.halt(task);
-    const id = task.uploadId;
+    this.dropSha(task);
+    // A task re-added from an earlier page session knows its session only from the resume map.
+    const id = task.uploadId || this.resumeMap()[task.fingerprint]?.id;
     this.setState(task, 'canceled');
     this.forget(task);
     task.uploadId = null;
     task.chunkState = null;
     task.digests = null;
     task.remote.clear();
-    if (id) del(`/api/uploads/${encodeURIComponent(id)}`).catch(() => {});
+    if (id) this.discard(`/api/uploads/${encodeURIComponent(id)}`);
     this.schedule();
   }
 
@@ -308,6 +324,7 @@ export class UploadManager extends EventTarget {
   restart(task) {
     if (!['failed', 'paused'].includes(task.state)) return;
     this.halt(task);
+    this.dropSha(task);
     const id = task.uploadId;
     this.forget(task);
     task.uploadId = null;
@@ -318,7 +335,7 @@ export class UploadManager extends EventTarget {
     task.error = '';
     task.errorCode = '';
     task.pauseReason = '';
-    if (id) del(`/api/uploads/${encodeURIComponent(id)}`).catch(() => {});
+    if (id) this.discard(`/api/uploads/${encodeURIComponent(id)}`);
     this.setState(task, 'queued');
     this.queue.push(task);
     this.schedule();
@@ -348,13 +365,14 @@ export class UploadManager extends EventTarget {
     for (const t of group.tasks) if (CANCELABLE.has(t.state)) this.cancel(t);
   }
 
-  /** Remove verified, corrupt and canceled rows. */
+  /** Remove verified, corrupt and canceled rows, and stored files whose verification is no longer followed. */
   clearFinished() {
-    const keep = this.tasks.filter((t) => !FINISHED_STATES.has(t.state));
+    const done = (t) => FINISHED_STATES.has(t.state) || t.unverified;
+    const keep = this.tasks.filter((t) => !done(t));
     if (keep.length === this.tasks.length) return;
     this.tasks = keep;
     for (const g of [...this.groups]) {
-      g.tasks = g.tasks.filter((t) => !FINISHED_STATES.has(t.state));
+      g.tasks = g.tasks.filter((t) => !done(t));
       if (!g.tasks.length) this.groups.delete(g);
     }
     this.structureChanged();
@@ -363,6 +381,7 @@ export class UploadManager extends EventTarget {
   /** Called after a successful sign-in: resume what a 401 paused. */
   resumeAfterAuth() {
     this.authPaused = false;
+    this.dispatchEvent(new Event('signedin'));
     for (const t of this.tasks) if (t.state === 'paused' && t.pauseReason === 'auth') this.resume(t);
     this.schedulePoll(0);
   }
@@ -401,7 +420,7 @@ export class UploadManager extends EventTarget {
     if (state === 'verified') this.dispatchEvent(new Event('verified'));
   }
 
-  /** Invalidate all async work of a task and abort its requests. */
+  /** Invalidate all async work of an upload attempt and abort its requests. The whole-file digest belongs to the file and keeps running. */
   halt(task) {
     task.gen++;
     for (const xhr of [...task.xhrs]) xhr.abort();
@@ -413,8 +432,32 @@ export class UploadManager extends EventTarget {
     task.cursor = 0;
     task.retry = [];
     task.attempts.clear();
+    task.resyncs = 0;
+  }
+
+  /** Forget the whole-file digest: its file, or the task, is being discarded. */
+  dropSha(task) {
     task.shaJob?.cancel();
     task.shaJob = null;
+  }
+
+  /**
+   * DELETE a session or file nobody will use again. It holds quota until then, so a failed request is
+   * retried for as long as the page lives (on 401: after the next sign-in); 404 means it is gone already.
+   */
+  async discard(path) {
+    let attempt = 0;
+    for (;;) {
+      try {
+        await del(path);
+        return;
+      } catch (err) {
+        if (err.status === 401) await new Promise((r) => this.addEventListener('signedin', r, { once: true }));
+        else if (!isRetryable(err)) return;
+        else if (err.status === 0 && !navigator.onLine) await waitOnline();
+        else await sleep(backoff(attempt++));
+      }
+    }
   }
 
   fail(task, message, code = '') {
@@ -520,14 +563,16 @@ export class UploadManager extends EventTarget {
       let upload = null;
       const savedId = task.uploadId || this.resumeMap()[task.fingerprint]?.id || null;
       if (savedId) {
-        try {
-          upload = await this.withRetry(task, gen, () => get(`/api/uploads/${encodeURIComponent(savedId)}`));
-          if (upload.size !== task.size) upload = null;
-        } catch (err) {
-          if (err instanceof StaleError) throw err;
-          if (err.status !== 404) throw err;
-          upload = null;
-        }
+        const id = encodeURIComponent(savedId);
+        upload = await this.withRetry(task, gen, () => get(`/api/uploads/${id}`).catch(notFound));
+        if (!upload) {
+          // Gone: expired, or completed without this page seeing the answer; the upload id is then the file id.
+          const file = await this.withRetry(task, gen, () => get(`/api/files/${id}`).catch(notFound));
+          if (file && file.size === task.size && file.owner_id === store.user?.id) {
+            this.completed(task, file);
+            return;
+          }
+        } else if (upload.size !== task.size) upload = null;
         if (!upload) {
           this.forget(task);
           task.uploadId = null;
@@ -537,16 +582,8 @@ export class UploadManager extends EventTarget {
       let fresh = false;
       if (!upload) {
         const body = { folder_id: task.folderId ?? null, path: task.path, size: task.size };
-        if (task.file.lastModified) body.last_modified = Math.floor(task.file.lastModified / 1000);
-        upload = await this.withRetry(task, gen, () =>
-          post('/api/uploads', body).then((u) => {
-            // Remember immediately so a pause/cancel racing this request never orphans the session.
-            task.uploadId = u.id;
-            task.digests = null;
-            this.remember(task);
-            return u;
-          }),
-        );
+        // Settled as soon as the answer is in, so a pause/cancel racing this request never orphans the session.
+        upload = await this.withRetry(task, gen, () => post('/api/uploads', body).then((u) => this.adopt(task, gen, u)));
         fresh = true;
       }
       if (task.gen !== gen) throw new StaleError();
@@ -575,25 +612,34 @@ export class UploadManager extends EventTarget {
       task.direct = !!upload.direct;
       task.bucketChecksums = !!upload.bucket_checksums;
       // Whole-file SHA-256 streams beside the chunk uploads; `complete` sends it.
-      if (!task.shaJob) task.shaJob = this.fileSha().compute(task.file);
+      this.shaOf(task);
       this.setState(task, 'uploading');
       if (fresh && task.path.includes('/')) emit('files-changed', { folderId: task.folderId });
       if (task.doneChunks === task.chunkCount) this.finalize(task);
     } catch (err) {
-      if (err instanceof StaleError || task.gen !== gen) {
-        // Created a session for a task that was canceled meanwhile → drop it server-side.
-        if (task.state === 'canceled' && task.uploadId) {
-          const id = task.uploadId;
-          task.uploadId = null;
-          this.forget(task);
-          del(`/api/uploads/${encodeURIComponent(id)}`).catch(() => {});
-        }
-        return;
-      }
+      if (err instanceof StaleError || task.gen !== gen) return;
       this.handleError(task, err);
     } finally {
       this.schedule();
     }
+  }
+
+  /**
+   * `POST /api/uploads` answered for the prepare of generation `gen`. The live attempt keeps its
+   * session; a stale one's goes to a task still waiting for one (paused, re-queued, failed) and is
+   * deleted otherwise (canceled, or already running on another session).
+   */
+  adopt(task, gen, upload) {
+    if (task.gen !== gen && (task.uploadId || task.state === 'canceled')) {
+      this.discard(`/api/uploads/${encodeURIComponent(upload.id)}`);
+      return upload;
+    }
+    // The live attempt replaces a session taken over from a stale one while it was creating its own.
+    if (task.uploadId) this.discard(`/api/uploads/${encodeURIComponent(task.uploadId)}`);
+    task.uploadId = upload.id;
+    task.digests = null;
+    this.remember(task);
+    return upload;
   }
 
   handleError(task, err) {
@@ -621,6 +667,7 @@ export class UploadManager extends EventTarget {
         }
         if (buffer.byteLength !== len) {
           this.buffers--;
+          this.dropSha(t);
           this.fail(t, 'The file changed size while uploading. Select it again to upload the new version.', 'file_changed');
           return;
         }
@@ -706,9 +753,20 @@ export class UploadManager extends EventTarget {
     xhr.send(buffer);
   }
 
-  fileSha() {
-    if (!this.sha) this.sha = new FileSha256();
-    return this.sha;
+  /**
+   * Whole-file SHA-256 of the task's file → promise. It depends on the file alone, so one job spans
+   * pauses and retries; a failed job is dropped so that the next attempt reads the file again.
+   */
+  shaOf(task) {
+    if (!task.shaJob) {
+      if (!this.sha) this.sha = new FileSha256();
+      const job = this.sha.compute(task.file);
+      job.promise.catch(() => {
+        if (task.shaJob === job) task.shaJob = null;
+      });
+      task.shaJob = job;
+    }
+    return task.shaJob.promise;
   }
 
   /** The bucket at `origin` is not reachable from this page (CORS / ETag not exposed): relay to it from now on. */
@@ -748,7 +806,8 @@ export class UploadManager extends EventTarget {
 
   /**
    * Direct mode: presign → PUT bytes to the bucket → read ETag → commit. The bucket checks the signed
-   * length and Content-MD5. CORS-blocked first PUT or an unreadable ETag → relay (this chunk included).
+   * length and Content-MD5. A chunk the bucket left unanswered twice (CORS) or an unreadable ETag →
+   * relay (this chunk included).
    */
   async sendDirect(job) {
     const { task: t, idx, hash, md5, buffer, gen, len } = job;
@@ -786,11 +845,16 @@ export class UploadManager extends EventTarget {
         return;
       }
       if (put.status === 0) {
-        if (!provenOrigins.has(origin) && navigator.onLine) {
-          // The first direct PUT to this bucket never reached it: CORS blocks it.
+        // A bucket that has never answered either blocks the page (CORS) or dropped one request:
+        // the chunk gets one ordinary retry before the origin is given up.
+        const suspect = !provenOrigins.has(origin) && navigator.onLine;
+        if (suspect && job.unanswered) {
           this.blockDirect(t, origin);
           next = () => this.sendQueue.unshift(job);
-        } else next = () => this.chunkFailed(job, new ApiError(0, 'network', 'Network error — check your connection.'));
+        } else {
+          if (suspect) job.unanswered = true;
+          next = () => this.chunkFailed(job, new ApiError(0, 'network', 'Network error — check your connection.'));
+        }
         return;
       }
       if (put.status >= 200 && put.status < 300) {
@@ -877,9 +941,11 @@ export class UploadManager extends EventTarget {
     }
     if (isRetryable(err)) {
       const offline = err.status === 0 && !navigator.onLine;
-      if (offline) t.attempts.set(job.idx, n - 1);
-      if (offline || n < MAX_ATTEMPTS) {
-        const wait = offline ? waitOnline() : sleep(backoff(n - 1));
+      // The per-user limit on concurrent chunks (other tabs upload too) is no failure of this chunk.
+      const throttled = err.code === 'too_many_requests';
+      if (offline || throttled) t.attempts.set(job.idx, n - 1);
+      if (offline || throttled || n < MAX_ATTEMPTS) {
+        const wait = offline ? waitOnline() : sleep(backoff(throttled ? 1 : n - 1));
         wait.then(() => {
           if (t.gen !== job.gen) {
             this.buffers--;
@@ -916,44 +982,42 @@ export class UploadManager extends EventTarget {
       const { hash: root } = await this.pool.hashBytes(all.buffer);
       if (t.gen !== gen) return;
       // The whole-file SHA-256 has been streaming since the upload started; usually it is done by now.
-      if (!t.shaJob) t.shaJob = this.fileSha().compute(t.file);
-      const sha256 = await t.shaJob.promise;
+      const sha256 = await this.shaOf(t);
       if (t.gen !== gen) return;
       const id = encodeURIComponent(t.uploadId);
       const res = await this.withRetry(t, gen, async () => {
+        let done;
         try {
-          return await post(`/api/uploads/${id}/complete`, { root_hash: root, sha256 });
+          done = await post(`/api/uploads/${id}/complete`, { root_hash: root, sha256 });
         } catch (err) {
           if (err.status !== 404) throw err;
           // A lost response to an earlier, successful complete: the upload id is now the file id.
           try {
-            return { file: await get(`/api/files/${id}`) };
+            done = { file: await get(`/api/files/${id}`) };
           } catch {
             throw err;
           }
         }
+        // Halted while the server was assembling, so the answer is stale but the file exists. Canceled:
+        // the session's DELETE found nothing, the file goes instead. Paused: there is nothing left to resume.
+        if (t.state === 'canceled') this.discard(`/api/files/${id}`);
+        else if (t.gen !== gen && t.state === 'paused') this.completed(t, done.file);
+        return done;
       });
-      this.forget(t);
-      t.fileRecord = res.file;
-      t.confirmed = t.size;
-      t.chunkState = null;
-      t.digests = null;
-      t.remote.clear();
-      t.shaJob = null;
-      // Bucket-checksum uploads come back `verified`; local ones are re-read by the server first.
-      this.setState(t, res.file.status === 'verifying' ? 'verifying' : res.file.status);
-      if (t.state === 'verifying') this.startPolling(t);
-      emit('files-changed', { folderId: t.folderId });
-      refreshUsageSoon();
+      this.completed(t, res.file);
     } catch (err) {
       if (err instanceof StaleError || t.gen !== gen) return;
-      if (err.code === 'incomplete_upload') {
+      if (err.code === 'incomplete_upload' && ++t.resyncs < MAX_RESYNCS) {
         // The server is missing chunks: re-sync `received` and send what is missing.
         this.setState(t, 'queued');
         this.queue.unshift(t);
+      } else if (err.code === 'incomplete_upload') {
+        this.fail(t, `${errorMessage(err)} (gave up after ${MAX_RESYNCS} attempts)`, err.code);
       } else if (err.code === 'checksum_mismatch') {
         // The bucket's checksum disagreed after assembly; the server dropped the object and the upload.
+        // Everything is read again, the whole-file digest included.
         this.forget(t);
+        this.dropSha(t);
         t.uploadId = null;
         t.digests = null;
         this.fail(t, errorMessage(err, 'The stored file did not match its checksums, so it was discarded. Retry to upload it again.'), err.code);
@@ -970,11 +1034,28 @@ export class UploadManager extends EventTarget {
     }
   }
 
+  /** The server holds the assembled file: drop the upload state and follow its verification. */
+  completed(t, file) {
+    this.forget(t);
+    this.dropSha(t);
+    t.fileRecord = file;
+    t.confirmed = t.size;
+    t.chunkState = null;
+    t.digests = null;
+    t.remote.clear();
+    // Bucket-checksum uploads come back `verified`; local ones are re-read by the server first.
+    this.setState(t, file.status);
+    if (t.state === 'verifying') this.startPolling(t);
+    emit('files-changed', { folderId: t.folderId });
+    refreshUsageSoon();
+  }
+
   // ───────────── verification polling ─────────────
 
   startPolling(t) {
     t.pollDelay = 1000;
     t.nextPoll = Date.now() + 1000;
+    t.pollUntil = Date.now() + VERIFY_WAIT + t.size / VERIFY_BYTES_PER_MS;
     this.pollSet.add(t);
     this.schedulePoll(1000);
   }
@@ -1008,6 +1089,11 @@ export class UploadManager extends EventTarget {
         this.pollSet.delete(t);
         this.setState(t, file.status);
         emit('files-changed', { folderId: t.folderId, fileId: file.id, status: file.status });
+      } else if (Date.now() >= t.pollUntil) {
+        // The server gives up on a read-back that keeps failing and leaves the file `verifying`.
+        this.pollSet.delete(t);
+        t.unverified = true;
+        this.changed();
       } else {
         t.pollDelay = Math.min(5000, Math.round(t.pollDelay * 1.5));
         t.nextPoll = Date.now() + t.pollDelay;

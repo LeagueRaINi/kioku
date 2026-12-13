@@ -66,6 +66,7 @@ export function mount(root, ctx) {
   let anchorIndex = -1;
   let focusIndex = -1;
   let loadCtrl = null;
+  let loadingShown = false; // the skeleton is up: no listing has been rendered since the last fresh load
   let pollTimer = 0;
   let pollDelay = 1500;
   let vlist = null;
@@ -248,6 +249,11 @@ export function mount(root, ctx) {
   function setSort(key) {
     sort = sort.key === key ? { key, dir: sort.dir === 'asc' ? 'desc' : 'asc' } : { key, dir: key === 'modified' || key === 'size' ? 'desc' : 'asc' };
     storageSet('kioku.sort', sort);
+    resort();
+  }
+
+  /** Re-sort in place: focus follows its item, the range anchor does not survive a reorder. */
+  function resort() {
     const focusedKey = items[focusIndex]?.key;
     applySort();
     focusIndex = focusedKey ? items.findIndex((i) => i.key === focusedKey) : -1;
@@ -409,10 +415,12 @@ export function mount(root, ctx) {
         next = cur < 0 ? 0 : cur - cols;
         break;
       case 'ArrowRight':
-        if (layout === 'grid') next = cur + 1;
+        if (layout !== 'grid') return;
+        next = cur + 1;
         break;
       case 'ArrowLeft':
-        if (layout === 'grid') next = cur - 1;
+        if (layout !== 'grid') return;
+        next = cur - 1;
         break;
       case 'Home':
         next = 0;
@@ -616,6 +624,19 @@ export function mount(root, ctx) {
     }
   }
 
+  /**
+   * Apply fresh server data to `item`. A background reload may have replaced the listed objects
+   * while a dialog was open, so the entry now listed under the same key is updated too.
+   * Returns that entry (undefined when it is no longer listed).
+   */
+  function applyRaw(item, raw) {
+    const next = toItem(item.type, raw);
+    const cur = items.find((i) => i.key === item.key);
+    if (cur && cur !== item) Object.assign(cur, next);
+    Object.assign(item, next);
+    return cur;
+  }
+
   async function renameItem(item) {
     const updated = await promptDialog({
       title: item.type === 'folder' ? 'Rename folder' : 'Rename file',
@@ -629,10 +650,9 @@ export function mount(root, ctx) {
       },
     });
     if (!updated || typeof updated !== 'object' || updated.name === item.name) return;
-    Object.assign(item, toItem(item.type, updated));
-    applySort();
-    vlist.setItems(items);
-    setFocus(items.indexOf(item));
+    const cur = applyRaw(item, updated);
+    resort();
+    if (cur) setFocus(items.indexOf(cur));
     toast.success(`Renamed to “${updated.name}”`);
   }
 
@@ -711,7 +731,7 @@ export function mount(root, ctx) {
     if (!(await confirmVerify(item.raw))) return false;
     try {
       const file = await post(`/api/files/${encodeURIComponent(item.id)}/verify`);
-      Object.assign(item, toItem('file', file));
+      applyRaw(item, file);
       vlist.refresh();
       toast.info(`Re-verifying “${item.name}”…`);
       pollDelay = 1500;
@@ -766,7 +786,7 @@ export function mount(root, ctx) {
       const [file, names] = await Promise.all([get(`/api/files/${encodeURIComponent(item.id)}`), isAdmin() ? storageBackends().catch(() => new Map()) : null]);
       backends = names;
       if (!alive) return;
-      Object.assign(item, toItem('file', file));
+      applyRaw(item, file);
       vlist.refresh();
       render(file);
     } catch (err) {
@@ -828,10 +848,13 @@ export function mount(root, ctx) {
     dropOverlay.classList.add('is-leaving');
     dropLeaving = setTimeout(hideDrop, 650);
   }
-  const onWindowDragEnter = (e) => {
-    if (dragHasFiles(e)) showDrop();
+  const WINDOW_DRAG_EVENTS = ['dragenter', 'dragleave', 'drop'];
+  const onWindowDrag = (e) => {
+    // Under a modal dialog the overlay is inert: it never sees the dragleave/drop that would hide it.
+    if (document.querySelector('dialog[open]')) hideDrop();
+    else if (e.type === 'dragenter' && dragHasFiles(e)) showDrop();
   };
-  window.addEventListener('dragenter', onWindowDragEnter);
+  for (const type of WINDOW_DRAG_EVENTS) window.addEventListener(type, onWindowDrag);
   dropOverlay.addEventListener('dragover', (e) => {
     e.preventDefault();
     e.dataTransfer.dropEffect = 'copy';
@@ -926,6 +949,7 @@ export function mount(root, ctx) {
     focusIndex = focusedKey ? items.findIndex((i) => i.key === focusedKey) : -1;
     anchorIndex = -1;
     if (!keepScroll) scroller.scrollTop = 0;
+    loadingShown = false;
     vlist.setItems(items);
     selectionChanged();
     updateStateLayer();
@@ -934,6 +958,7 @@ export function mount(root, ctx) {
   }
 
   function showLoading() {
+    loadingShown = true;
     stateLayer.hidden = false;
     mountEl(stateLayer, skeletonRows(10));
   }
@@ -944,8 +969,7 @@ export function mount(root, ctx) {
     const s = loadCtrl.signal;
     if (!quiet) {
       // A fresh (non-background) load is a new listing: nothing from before stays selected.
-      selection.clear();
-      anchorIndex = -1;
+      clearSelection();
       showLoading();
     }
     try {
@@ -965,9 +989,15 @@ export function mount(root, ctx) {
       }
     } catch (err) {
       if (err.name === 'AbortError' || s.aborted || signal.aborted) return;
-      if (quiet) return;
+      // A failed background refresh keeps the current listing; under the skeleton there is none to keep.
+      if (quiet && !loadingShown) return;
+      loadingShown = false;
       items = [];
+      focusIndex = -1;
       vlist.setItems(items);
+      clearSelection();
+      updateCount();
+      syncActiveDescendant();
       stateLayer.hidden = false;
       if (err.status === 404 && !searchQuery) {
         setTitle('Folder not found');
@@ -984,7 +1014,6 @@ export function mount(root, ctx) {
     const next = q.trim();
     if (next === searchQuery) return;
     searchQuery = next;
-    selection.clear();
     load();
   };
   const debouncedSearch = debounce(runSearch, 250);
@@ -1041,10 +1070,8 @@ export function mount(root, ctx) {
       vlist.setItems(items);
       updateStateLayer();
     } else if (changed) {
-      if (sort.key === 'status') {
-        applySort();
-        vlist.setItems(items);
-      } else vlist.refresh();
+      if (sort.key === 'status') resort();
+      else vlist.refresh();
     }
     schedulePoll();
   }
@@ -1082,7 +1109,7 @@ export function mount(root, ctx) {
     offChanged();
     document.removeEventListener('keydown', onGlobalKey);
     vlist?.destroy();
-    window.removeEventListener('dragenter', onWindowDragEnter);
+    for (const type of WINDOW_DRAG_EVENTS) window.removeEventListener(type, onWindowDrag);
     hideDrop();
     dropOverlay.remove();
   };

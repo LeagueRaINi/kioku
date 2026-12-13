@@ -115,7 +115,7 @@ function fieldControl(f, backend) {
 async function openBackendForm(kind, backend) {
   const editing = !!backend;
   const builtin = !!backend?.builtin;
-  const nameInput = input({ value: backend?.name ?? '', maxlength: '100', autocomplete: 'off', 'aria-required': 'true' });
+  const nameInput = input({ value: backend?.name ?? '', maxlength: '64', autocomplete: 'off', 'aria-required': 'true' });
   const controls = builtin ? [] : kind.fields.map((f) => ({ f, c: fieldControl(f, backend) }));
   const result = testLine();
   const content = h(

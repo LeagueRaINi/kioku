@@ -4,15 +4,25 @@
 // Message out: {id, hash: hex, md5?: hex, buffer: ArrayBuffer (transferred)} | {id, error, name}
 
 let wasm = null;
+let ready = null;
 let bufPtr = 0;
 let bufCap = 0;
 let outPtr = 0;
 
-const ready = WebAssembly.instantiateStreaming(fetch('/assets/wasm/hasher.wasm', { credentials: 'same-origin' })).then(({ instance }) => {
-  wasm = instance.exports;
-  outPtr = wasm.alloc(48);
-  if (!outPtr) throw new Error('WASM allocation failed');
-});
+/** Load the hasher once; a failed load (offline, proxy error) is tried again by the next message. */
+function init() {
+  ready ??= WebAssembly.instantiateStreaming(fetch('/assets/wasm/hasher.wasm', { credentials: 'same-origin' }))
+    .then(({ instance }) => {
+      wasm = instance.exports;
+      outPtr = wasm.alloc(48);
+      if (!outPtr) throw new Error('WASM allocation failed');
+    })
+    .catch((err) => {
+      ready = null;
+      throw err;
+    });
+  return ready;
+}
 
 const HEX = Array.from({ length: 256 }, (_, i) => i.toString(16).padStart(2, '0'));
 
@@ -45,7 +55,7 @@ function load(bytes) {
 self.addEventListener('message', async (e) => {
   const { id, blob, bytes } = e.data;
   try {
-    await ready;
+    await init();
     if (bytes) {
       const len = load(new Uint8Array(bytes));
       wasm.hash(bufPtr, len, outPtr);

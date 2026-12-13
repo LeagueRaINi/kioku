@@ -7,11 +7,11 @@ import { bytesToGiB, gibToBytes, MIB } from '../format.js';
 import { button, errorState, field, formError, input, pageHeader, setTitle, showError, skeletonCards, switchControl, withBusy } from '../components/ui.js';
 import { toast } from '../components/toast.js';
 
-const CONFIG_KEYS = ['site_name', 'registration_enabled', 'public_shares_enabled'];
+const CONFIG_KEYS = ['site_name', 'registration_enabled', 'public_shares_enabled', 'max_share_days'];
 
 /** Text field bound to a string setting. */
-function textSetting(key, { label, hint, placeholder, validate }) {
-  const inp = input({ name: key, autocomplete: 'off', spellcheck: 'false', placeholder });
+function textSetting(key, { label, hint, placeholder, maxlength, validate }) {
+  const inp = input({ name: key, autocomplete: 'off', spellcheck: 'false', placeholder, maxlength });
   return {
     key,
     el: field({ label, control: inp, hint }),
@@ -96,7 +96,7 @@ export function mount(root, ctx) {
   let loaded = null;
 
   const fields = {
-    site_name: textSetting('site_name', { label: 'Site name', hint: 'Shown in the header, page titles and on public share pages.' }),
+    site_name: textSetting('site_name', { label: 'Site name', maxlength: '64', hint: 'Shown in the header, page titles and on public share pages.' }),
     public_base_url: textSetting('public_base_url', {
       label: 'Public URL (optional)',
       placeholder: 'https://files.example.com',
@@ -242,7 +242,7 @@ export function mount(root, ctx) {
       const settings = await put('/api/admin/settings', body);
       apply(settings);
       if (CONFIG_KEYS.some((k) => k in body)) {
-        setState({ config: { ...store.config, site_name: settings.site_name, registration_enabled: settings.registration_enabled, public_shares_enabled: settings.public_shares_enabled } });
+        setState({ config: { ...store.config, site_name: settings.site_name, registration_enabled: settings.registration_enabled, public_shares_enabled: settings.public_shares_enabled, max_share_days: settings.max_share_days } });
         setTitle('Settings');
       }
       toast.success('Settings saved.');

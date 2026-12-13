@@ -58,6 +58,9 @@ function setNetworkDown(down) {
   netEvents.dispatchEvent(new Event(down ? 'offline' : 'online'));
 }
 
+// The browser is back on a network: a request failing after this must be reported again.
+window.addEventListener('online', () => setNetworkDown(false));
+
 export async function api(method, path, body, { signal, keepalive } = {}) {
   const init = { method, headers: { Accept: 'application/json' }, credentials: 'same-origin', signal, keepalive };
   if (body !== undefined) {

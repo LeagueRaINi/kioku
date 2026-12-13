@@ -31,7 +31,7 @@ export function openDialog({ title, description, content, actions = [], size = '
       'header',
       { class: 'dialog__header' },
       h('div', { class: 'dialog__titles' }, h('h2', { class: 'dialog__title', id: titleId }, title), description ? h('p', { class: 'dialog__desc' }, description) : null),
-      closable ? h('button', { type: 'button', class: 'btn btn--ghost btn--icon dialog__close', 'aria-label': 'Close', onClick: () => close(undefined) }, icon('x')) : null,
+      closable ? h('button', { type: 'button', class: 'btn btn--ghost btn--icon dialog__close', 'aria-label': 'Close', onClick: () => !busy && close(undefined) }, icon('x')) : null,
     ),
     body,
     errorEl,
@@ -89,13 +89,16 @@ export function openDialog({ title, description, content, actions = [], size = '
     setTimeout(() => dialog.remove(), 220);
   });
   if (closable) {
-    // Backdrop click: the pointer lands on the <dialog> element itself, outside the form box.
+    // Backdrop click: the primary press lands on the <dialog> element itself, outside the form box,
+    // and the click that completes that same gesture does too.
+    let backdropPress = false;
     dialog.addEventListener('pointerdown', (e) => {
-      if (e.target !== dialog || busy) return;
       const r = form.getBoundingClientRect();
-      if (e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom) {
-        dialog.addEventListener('click', () => close(undefined), { once: true });
-      }
+      backdropPress = e.button === 0 && e.target === dialog && (e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom);
+    });
+    dialog.addEventListener('click', (e) => {
+      if (backdropPress && e.target === dialog && !busy) close(undefined);
+      backdropPress = false;
     });
   }
 

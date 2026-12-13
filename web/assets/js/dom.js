@@ -140,7 +140,9 @@ export async function copyText(value) {
     return true;
   } catch {
     const ta = h('textarea', { value, readonly: true, style: { position: 'fixed', opacity: '0' } });
-    document.body.append(ta);
+    // Under a modal, <body> is inert: only the topmost dialog can hold the selection.
+    const host = [...document.querySelectorAll('dialog[open]')].pop() ?? document.body;
+    host.append(ta);
     ta.select();
     let ok = false;
     try {

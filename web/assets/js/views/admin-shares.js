@@ -1,15 +1,18 @@
-// /admin/shares — every share link on the server, with client-side search by name/owner.
+// /admin/shares — every share link on the server, paginated, with server-side search by name/owner.
 import { h, mount as setChildren, debounce } from '../dom.js';
-import { get, qs } from '../api.js';
+import { get, qs, superseded } from '../api.js';
 import { icon } from '../icons.js';
 import { pluralize } from '../format.js';
 import { button, emptyState, errorState, input, pageHeader, setTitle, skeletonRows, withBusy } from '../components/ui.js';
-import { shareHead, shareTargetCell, shareInfoCells, shareActionsCell } from './shares.js';
+import { SHARES_PER_PAGE, shareHead, shareTargetCell, shareInfoCells, shareActionsCell, sharePagination } from './shares.js';
 
 export function mount(root, ctx) {
   setTitle('All shares');
   let items = [];
+  let total = 0;
   let q = ctx.query.get('q') ?? '';
+  let page = Math.max(1, Number.parseInt(ctx.query.get('page') ?? '1', 10) || 1);
+  let controller = null;
 
   const refreshBtn = button({ label: 'Refresh', icon: 'refresh', onClick: () => withBusy(refreshBtn, load) });
   const searchInput = input({ type: 'search', placeholder: 'Filter by name or owner', value: q, 'aria-label': 'Filter shares', autocomplete: 'off', spellcheck: 'false' });
@@ -17,10 +20,13 @@ export function mount(root, ctx) {
   const content = h('div', { class: 'adm-content' }, skeletonRows(6));
 
   const onSearch = debounce(() => {
-    q = searchInput.value.trim();
-    history.replaceState(history.state, '', location.pathname + qs({ q }));
-    render();
-  }, 150);
+    const next = searchInput.value.trim();
+    if (next === q) return;
+    q = next;
+    page = 1;
+    syncUrl();
+    load();
+  }, 250);
   searchInput.addEventListener('input', onSearch);
 
   setChildren(
@@ -34,13 +40,31 @@ export function mount(root, ctx) {
     ),
   );
 
+  function syncUrl() {
+    history.replaceState(history.state, '', location.pathname + qs({ q, page: page > 1 ? page : '' }));
+  }
+
   async function load() {
+    if (ctx.signal.aborted) return;
+    controller?.abort(superseded());
+    const ctl = new AbortController();
+    controller = ctl;
+    content.classList.add('adm-busy');
+    content.setAttribute('aria-busy', 'true');
     try {
-      const res = await get('/api/admin/shares', { signal: ctx.signal });
+      const res = await get(`/api/admin/shares${qs({ q, limit: SHARES_PER_PAGE, offset: (page - 1) * SHARES_PER_PAGE })}`, { signal: ctl.signal });
+      const lastPage = Math.max(1, Math.ceil(res.total / SHARES_PER_PAGE));
+      if (page > lastPage) {
+        // The page emptied (its last link was revoked or expired away): step back.
+        page = lastPage;
+        syncUrl();
+        return load();
+      }
       items = res.items;
+      total = res.total;
       render();
     } catch (err) {
-      if (ctx.signal.aborted) return;
+      if (ctl.signal.aborted) return;
       countEl.textContent = '';
       setChildren(
         content,
@@ -49,72 +73,69 @@ export function mount(root, ctx) {
           load();
         }),
       );
+    } finally {
+      if (controller === ctl) {
+        controller = null;
+        content.classList.remove('adm-busy');
+        content.removeAttribute('aria-busy');
+      }
     }
   }
 
-  function filtered() {
-    const needle = q.toLowerCase();
-    if (!needle) return items;
-    return items.filter((s) => s.name.toLowerCase().includes(needle) || (s.owner_username ?? '').toLowerCase().includes(needle));
-  }
-
-  function updateCount(visible) {
-    countEl.textContent = visible === items.length ? pluralize(items.length, 'link') : `${pluralize(visible, 'match', 'matches')} of ${pluralize(items.length, 'link')}`;
+  function goTo(p) {
+    page = Math.max(1, p);
+    syncUrl();
+    load();
+    root.scrollTo?.({ top: 0 });
   }
 
   function render() {
+    countEl.textContent = total ? pluralize(total, 'link') : '';
     if (!items.length) {
-      countEl.textContent = '';
-      setChildren(content, emptyState({ icon: 'share', title: 'No share links', text: 'Nobody has shared a file or folder yet.' }));
-      return;
-    }
-    const list = filtered();
-    updateCount(list.length);
-    if (!list.length) {
       setChildren(
         content,
-        emptyState({
-          icon: 'search',
-          title: 'No matching shares',
-          text: `Nothing matches “${q}”.`,
-          actions: [
-            button({
-              label: 'Clear filter',
-              icon: 'x',
-              onClick: () => {
-                searchInput.value = '';
-                onSearch.cancel();
-                q = '';
-                history.replaceState(history.state, '', location.pathname);
-                render();
-              },
-            }),
-          ],
-        }),
+        q
+          ? emptyState({
+              icon: 'search',
+              title: 'No matching shares',
+              text: `Nothing matches “${q}”.`,
+              actions: [
+                button({
+                  label: 'Clear filter',
+                  icon: 'x',
+                  onClick: () => {
+                    searchInput.value = '';
+                    onSearch.cancel();
+                    q = '';
+                    page = 1;
+                    syncUrl();
+                    load();
+                  },
+                }),
+              ],
+            })
+          : emptyState({ icon: 'share', title: 'No share links', text: 'Nobody has shared a file or folder yet.' }),
       );
       return;
     }
-    setChildren(content, h('div', { class: 'table-wrap' }, h('table', { class: 'table' }, shareHead(true), h('tbody', null, list.map(row)))));
+    setChildren(content, h('div', { class: 'table-wrap' }, h('table', { class: 'table' }, shareHead(true), h('tbody', null, items.map(row)))), sharePagination({ page, count: items.length, total, goTo }));
   }
 
+  // Revoking shifts the following links up across the page boundary: refetch the page.
   function row(share) {
-    const tr = h(
+    return h(
       'tr',
       null,
       shareTargetCell(share),
       h('td', null, h('a', { href: `/admin/users${qs({ q: share.owner_username })}` }, share.owner_username)),
       shareInfoCells(share),
-      shareActionsCell(share, () => {
-        items = items.filter((s) => s.id !== share.id);
-        tr.remove();
-        const visible = filtered().length;
-        if (items.length && visible) updateCount(visible);
-        else render();
-      }),
+      shareActionsCell(share, load),
     );
-    return tr;
   }
 
   load();
-  return () => onSearch.cancel();
+  return () => {
+    onSearch.cancel();
+    controller?.abort(superseded('View closed'));
+  };
 }

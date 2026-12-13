@@ -2,17 +2,18 @@
 import { h } from '../dom.js';
 import { icon } from '../icons.js';
 import { post } from '../api.js';
-import { formatDateTime } from '../format.js';
+import { formatDateTime, pluralize } from '../format.js';
 import { store } from '../state.js';
 import { openDialog } from './dialog.js';
 import { field, input, segmented, copyButton, detailList, badge, button } from './ui.js';
 import { toast } from './toast.js';
 import { canNativeShare, nativeShare } from '../pwa.js';
 
+const DAY_MS = 86400000;
 const PRESETS = [
-  { value: '1', label: '1 day' },
-  { value: '7', label: '7 days' },
-  { value: '30', label: '30 days' },
+  { value: '1', label: '1 day', days: 1 },
+  { value: '7', label: '7 days', days: 7 },
+  { value: '30', label: '30 days', days: 30 },
   { value: 'never', label: 'Never' },
   { value: 'custom', label: 'Custom' },
 ];
@@ -34,9 +35,17 @@ export async function openShareDialog({ kind, id, name }) {
     return null;
   }
 
-  let expiry = '7';
-  const tomorrow = new Date(Date.now() + 86400000);
-  const dateInput = input({ type: 'date', min: isoDate(tomorrow), value: isoDate(new Date(Date.now() + 14 * 86400000)), 'aria-label': 'Expiry date' });
+  // Server limit on a share's lifetime (0 = none): with one, "Never" and longer presets are not offered.
+  const maxDays = store.config?.max_share_days || 0;
+  const presets = maxDays ? PRESETS.filter((p) => (p.days ? p.days <= maxDays : p.value === 'custom')) : PRESETS;
+  let expiry = presets.some((p) => p.value === '7') ? '7' : presets.findLast((p) => p.days).value;
+  const dateInput = input({
+    type: 'date',
+    min: isoDate(new Date(Date.now() + DAY_MS)),
+    max: maxDays ? isoDate(new Date(Date.now() + maxDays * DAY_MS)) : undefined,
+    value: isoDate(new Date(Date.now() + Math.min(14, maxDays || 14) * DAY_MS)),
+    'aria-label': 'Expiry date',
+  });
   const dateWrap = h('div', { class: 'share-form__date', hidden: true }, dateInput);
   const passwordInput = input({ type: 'password', autocomplete: 'new-password', placeholder: 'No password', maxlength: '256' });
   const reveal = h(
@@ -58,7 +67,7 @@ export async function openShareDialog({ kind, id, name }) {
   const maxInput = input({ type: 'number', min: '1', step: '1', inputmode: 'numeric', placeholder: 'Unlimited' });
 
   const expirySeg = segmented({
-    options: PRESETS,
+    options: presets,
     value: expiry,
     label: 'Link expiry',
     onChange: (v) => {
@@ -72,7 +81,7 @@ export async function openShareDialog({ kind, id, name }) {
     'div',
     { class: 'share-form' },
     h('div', { class: 'share-form__target' }, icon(kind === 'folder' ? 'folder' : 'file'), h('span', { class: 'truncate' }, name), badge(kind === 'folder' ? 'Folder' : 'File', 'neutral')),
-    h('div', { class: 'field' }, h('span', { class: 'field__label', id: 'share-exp-label' }, 'Expires'), expirySeg, dateWrap),
+    h('div', { class: 'field' }, h('span', { class: 'field__label', id: 'share-exp-label' }, 'Expires'), expirySeg, dateWrap, maxDays ? h('p', { class: 'field__hint' }, `Links on this server last at most ${pluralize(maxDays, 'day')}.`) : null),
     (() => {
       const f = field({ label: 'Password (optional)', control: passwordInput, hint: 'Visitors must enter it before they can see or download anything.' });
       const wrap = h('div', { class: 'input-with-affix' });
@@ -97,13 +106,16 @@ export async function openShareDialog({ kind, id, name }) {
         onClick: async () => {
           const body = kind === 'folder' ? { folder_id: id } : { file_id: id };
           if (passwordInput.value) body.password = passwordInput.value;
-          if (expiry === 'never') body.expires_at = null;
+          // null = no expiry, or exactly the server's limit when there is one (immune to client clock skew).
+          if (expiry === 'never' || Number(expiry) === maxDays) body.expires_at = null;
           else if (expiry === 'custom') {
             if (!dateInput.value) throw new Error('Choose an expiry date.');
+            if (maxDays && dateInput.value > dateInput.max) throw new Error(`The expiry date can be at most ${pluralize(maxDays, 'day')} from now.`);
             const [y, m, d] = dateInput.value.split('-').map(Number);
             const end = new Date(y, m - 1, d, 23, 59, 59);
             if (end.getTime() <= Date.now()) throw new Error('The expiry date must be in the future.');
-            body.expires_at = Math.floor(end.getTime() / 1000);
+            // The end of the limit's own date lies past the limit: let the server apply the maximum.
+            body.expires_at = maxDays && end.getTime() > Date.now() + maxDays * DAY_MS ? null : Math.floor(end.getTime() / 1000);
           } else {
             body.expires_at = Math.floor(Date.now() / 1000) + Number(expiry) * 86400;
           }

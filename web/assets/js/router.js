@@ -25,9 +25,13 @@ export function matchRoute(pathname) {
     const m = r.re.exec(pathname);
     if (m) {
       const params = {};
-      r.keys.forEach((k, i) => {
-        params[k] = decodeURIComponent(m[i + 1]);
-      });
+      try {
+        r.keys.forEach((k, i) => {
+          params[k] = decodeURIComponent(m[i + 1]);
+        });
+      } catch {
+        continue; // malformed percent-escape: not a valid parameter, so no match
+      }
       return { route: r, params };
     }
   }

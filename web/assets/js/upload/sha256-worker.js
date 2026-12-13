@@ -4,19 +4,29 @@
 // Message out: {id, sha256: hex} | {id, canceled: true} | {id, error, name}
 
 let wasm = null;
+let ready = null;
 let bufPtr = 0;
 let bufCap = 0;
 let outPtr = 0;
 const PIECE = 1024 * 1024;
 const canceled = new Set();
 
-const ready = WebAssembly.instantiateStreaming(fetch('/assets/wasm/hasher.wasm', { credentials: 'same-origin' })).then(({ instance }) => {
-  wasm = instance.exports;
-  outPtr = wasm.alloc(32);
-  bufPtr = wasm.alloc(PIECE);
-  bufCap = PIECE;
-  if (!outPtr || !bufPtr) throw new Error('WASM allocation failed');
-});
+/** Load the hasher once; a failed load (offline, proxy error) is tried again by the next message. */
+function init() {
+  ready ??= WebAssembly.instantiateStreaming(fetch('/assets/wasm/hasher.wasm', { credentials: 'same-origin' }))
+    .then(({ instance }) => {
+      wasm = instance.exports;
+      outPtr = wasm.alloc(32);
+      bufPtr = wasm.alloc(PIECE);
+      bufCap = PIECE;
+      if (!outPtr || !bufPtr) throw new Error('WASM allocation failed');
+    })
+    .catch((err) => {
+      ready = null;
+      throw err;
+    });
+  return ready;
+}
 
 const HEX = Array.from({ length: 256 }, (_, i) => i.toString(16).padStart(2, '0'));
 
@@ -56,7 +66,7 @@ self.addEventListener('message', async (e) => {
     return;
   }
   try {
-    await ready;
+    await init();
     const sha256 = canceled.has(id) ? null : await digestFile(id, file);
     self.postMessage(sha256 === null ? { id, canceled: true } : { id, sha256 });
   } catch (err) {

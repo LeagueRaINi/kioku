@@ -225,7 +225,8 @@ export function mount(root, ctx) {
     entries.push(
       { separator: true },
       { label: 'Set quota…', icon: 'hard-drive', onSelect: () => quotaDialog(u) },
-      { label: 'Reset password…', icon: 'key', onSelect: () => passwordDialog(u) },
+      // Resetting revokes every session of that user, the current one included: own password goes through Account.
+      { label: 'Reset password…', icon: 'key', disabled: isSelf, hint: isSelf ? 'Use Account' : undefined, onSelect: () => passwordDialog(u) },
       { separator: true },
       { label: 'Delete…', icon: 'trash', danger: true, disabled: isSelf, hint: selfHint, onSelect: () => remove(u) },
     );
